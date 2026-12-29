@@ -13,3 +13,10 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Environment & Supabase local state
+.env
+.env.local
+.env.*.local
+supabase/functions/.env
+supabase/.temp/

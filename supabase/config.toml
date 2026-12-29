@@ -1,0 +1,6 @@
+project_id = "gupit"
+
+[functions.gupit-analyze]
+# Gateway JWT verification is disabled to support sb_publishable_ keys;
+# caller JWTs are strictly validated in-code via supabase.auth.getUser(token).
+verify_jwt = false
