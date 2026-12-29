@@ -92,11 +92,11 @@ fun GupitApp(
             }
             composable(GupitDestination.Scan.route) {
                 ScanScreen(
-                    onCapturePlaceholder = {
+                    onPhotoConfirmed = {
                         coroutineScope.launch {
                             snackbarHostState.currentSnackbarData?.dismiss()
                             snackbarHostState.showSnackbar(
-                                message = "Capture placeholder — camera scan coming soon.",
+                                message = "Photo captured locally — style analysis coming next.",
                                 duration = SnackbarDuration.Short
                             )
                         }

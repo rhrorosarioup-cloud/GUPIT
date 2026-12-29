@@ -1,10 +1,34 @@
 package com.group5.gupit.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview as CameraPreview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,34 +38,160 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.group5.gupit.camera.FaceDetectionAnalyzer
+import com.group5.gupit.camera.FaceDetectionStatus
 import com.group5.gupit.ui.theme.GUPITTheme
 import com.group5.gupit.ui.theme.GupitBlack
 import com.group5.gupit.ui.theme.GupitBorder
 import com.group5.gupit.ui.theme.GupitMutedText
 import com.group5.gupit.ui.theme.GupitSoftWhite
 import com.group5.gupit.ui.theme.GupitSurface
+import com.group5.gupit.ui.theme.GupitSurfaceElevated
 import com.group5.gupit.ui.theme.GupitWhite
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private data class CapturedPhoto(
+    val file: File,
+    val bitmap: ImageBitmap
+)
 
 /**
- * Placeholder face-scan screen with viewfinder canvas framing and capture feedback trigger.
+ * Face-scan screen with runtime camera permission handling, live front-camera preview,
+ * on-device ML Kit face detection gating, and local photo capture preview/retake.
  */
 @Composable
 fun ScanScreen(
-    onCapturePlaceholder: () -> Unit,
+    onPhotoConfirmed: (File) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isInspectionMode = LocalInspectionMode.current
+    val coroutineScope = rememberCoroutineScope()
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            if (isInspectionMode) {
+                true
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        )
+    }
+    var hasRequestedPermission by remember { mutableStateOf(false) }
+    var isPermanentlyDenied by remember { mutableStateOf(false) }
+
+    var faceStatus by remember { mutableStateOf(FaceDetectionStatus.NoFace) }
+    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var isCapturing by remember { mutableStateOf(false) }
+    var captureError by remember { mutableStateOf<String?>(null) }
+    var capturedPhoto by remember { mutableStateOf<CapturedPhoto?>(null) }
+
+    val latestCapturedPhoto by rememberUpdatedState(capturedPhoto)
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        hasRequestedPermission = true
+        if (granted) {
+            isPermanentlyDenied = false
+        } else {
+            val shouldShowRationale = context.findActivity()?.let { activity ->
+                ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    Manifest.permission.CAMERA
+                )
+            } ?: false
+            isPermanentlyDenied = !shouldShowRationale
+        }
+    }
+
+    LaunchedEffect(isInspectionMode) {
+        if (!isInspectionMode && !hasCameraPermission && !hasRequestedPermission) {
+            hasRequestedPermission = true
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, isInspectionMode) {
+        if (isInspectionMode) {
+            return@DisposableEffect onDispose {}
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                hasCameraPermission = granted
+                if (granted) {
+                    isPermanentlyDenied = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            latestCapturedPhoto?.file?.delete()
+        }
+    }
+
+    val viewfinderShape = RoundedCornerShape(20.dp)
+    val canCapture = hasCameraPermission &&
+        capturedPhoto == null &&
+        faceStatus == FaceDetectionStatus.SingleFaceReady &&
+        !isCapturing &&
+        imageCapture != null
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -56,13 +206,17 @@ fun ScanScreen(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Center your face",
+                text = if (capturedPhoto != null) "Review photo" else "Center your face",
                 style = MaterialTheme.typography.headlineMedium,
                 color = GupitWhite
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Align eyes and jawline inside the guide frame.",
+                text = if (capturedPhoto != null) {
+                    "Check framing and lighting before continuing."
+                } else {
+                    "Align eyes and jawline inside the guide frame."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = GupitMutedText
             )
@@ -74,31 +228,342 @@ fun ScanScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            shape = RoundedCornerShape(20.dp),
+            shape = viewfinderShape,
             color = GupitSurface,
             border = BorderStroke(1.dp, GupitBorder)
         ) {
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(viewfinderShape),
                 contentAlignment = Alignment.Center
             ) {
-                ViewfinderOverlay(modifier = Modifier.fillMaxSize())
+                val photo = capturedPhoto
+                when {
+                    photo != null -> {
+                        Image(
+                            bitmap = photo.bitmap,
+                            contentDescription = "Captured face scan photo",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        StatusPill(
+                            text = "Photo captured",
+                            highlighted = true,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 16.dp)
+                        )
+                    }
 
-                Text(
-                    text = "Camera preview placeholder",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = GupitMutedText
-                )
+                    !hasCameraPermission -> {
+                        CameraPermissionFallback(
+                            isPermanentlyDenied = isPermanentlyDenied,
+                            onRequestPermission = {
+                                permissionLauncher.launch(Manifest.permission.CAMERA)
+                            },
+                            onOpenSettings = {
+                                context.openAppSettings()
+                            }
+                        )
+                    }
+
+                    cameraError != null -> {
+                        CameraErrorState(message = cameraError ?: "Camera unavailable.")
+                    }
+
+                    else -> {
+                        if (!isInspectionMode) {
+                            CameraPreviewContent(
+                                onFaceStatusChanged = { status ->
+                                    faceStatus = status
+                                },
+                                onImageCaptureReady = { capture ->
+                                    imageCapture = capture
+                                },
+                                onCameraError = { error ->
+                                    cameraError = error
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        ViewfinderOverlay(
+                            faceStatus = faceStatus,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        val statusText = when (faceStatus) {
+                            FaceDetectionStatus.NoFace -> "Center your face"
+                            FaceDetectionStatus.SingleFaceReady -> "Face detected — Ready"
+                            FaceDetectionStatus.MultipleFaces -> "Only one face in frame"
+                        }
+                        StatusPill(
+                            text = statusText,
+                            highlighted = faceStatus == FaceDetectionStatus.SingleFaceReady,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 16.dp)
+                        )
+
+                        captureError?.let { errorMessage ->
+                            StatusPill(
+                                text = errorMessage,
+                                highlighted = false,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 16.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
 
         Spacer(modifier = Modifier.height(20.dp))
 
+        val activePhoto = capturedPhoto
+        if (activePhoto != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        activePhoto.file.delete()
+                        capturedPhoto = null
+                        faceStatus = FaceDetectionStatus.NoFace
+                        captureError = null
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(54.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, GupitBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = GupitSurface,
+                        contentColor = GupitWhite
+                    )
+                ) {
+                    Text(
+                        text = "Retake",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                Button(
+                    onClick = { onPhotoConfirmed(activePhoto.file) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(54.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GupitWhite,
+                        contentColor = GupitBlack
+                    )
+                ) {
+                    Text(
+                        text = "Use Photo",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        } else {
+            Button(
+                onClick = {
+                    val captureUseCase = imageCapture ?: return@Button
+                    if (isCapturing) return@Button
+                    isCapturing = true
+                    captureError = null
+
+                    val outputFile = File(
+                        context.cacheDir,
+                        "gupit_scan_${System.currentTimeMillis()}.jpg"
+                    )
+                    val outputOptions = ImageCapture.OutputFileOptions.Builder(outputFile)
+                        .setMetadata(
+                            ImageCapture.Metadata().apply {
+                                isReversedHorizontal = true
+                            }
+                        )
+                        .build()
+
+                    captureUseCase.takePicture(
+                        outputOptions,
+                        ContextCompat.getMainExecutor(context),
+                        object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(
+                                outputFileResults: ImageCapture.OutputFileResults
+                            ) {
+                                coroutineScope.launch {
+                                    try {
+                                        val bitmap = withContext(Dispatchers.IO) {
+                                            decodeOrientedImageBitmap(outputFile)
+                                        }
+                                        if (bitmap != null) {
+                                            capturedPhoto = CapturedPhoto(
+                                                file = outputFile,
+                                                bitmap = bitmap
+                                            )
+                                        } else {
+                                            outputFile.delete()
+                                            captureError = "Failed to load captured photo."
+                                        }
+                                    } catch (e: CancellationException) {
+                                        outputFile.delete()
+                                        throw e
+                                    } finally {
+                                        isCapturing = false
+                                    }
+                                }
+                            }
+
+                            override fun onError(exception: ImageCaptureException) {
+                                outputFile.delete()
+                                captureError = "Unable to capture photo."
+                                isCapturing = false
+                            }
+                        }
+                    )
+                },
+                enabled = canCapture,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = GupitWhite,
+                    contentColor = GupitBlack,
+                    disabledContainerColor = GupitSurfaceElevated,
+                    disabledContentColor = GupitMutedText
+                )
+            ) {
+                Text(
+                    text = if (isCapturing) "Capturing..." else "Capture",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraPreviewContent(
+    onFaceStatusChanged: (FaceDetectionStatus) -> Unit,
+    onImageCaptureReady: (ImageCapture?) -> Unit,
+    onCameraError: (String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnFaceStatusChanged by rememberUpdatedState(onFaceStatusChanged)
+    val latestOnImageCaptureReady by rememberUpdatedState(onImageCaptureReady)
+    val latestOnCameraError by rememberUpdatedState(onCameraError)
+
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, previewView) {
+        val analysisExecutor = Executors.newSingleThreadExecutor()
+        val analyzer = FaceDetectionAnalyzer { status ->
+            latestOnFaceStatusChanged(status)
+        }
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        var isDisposed = false
+        var boundProvider: ProcessCameraProvider? = null
+
+        cameraProviderFuture.addListener(
+            {
+                if (isDisposed) return@addListener
+                try {
+                    val provider = cameraProviderFuture.get()
+                    boundProvider = provider
+
+                    if (!provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                        latestOnImageCaptureReady(null)
+                        latestOnCameraError("Front camera is unavailable on this device.")
+                        return@addListener
+                    }
+
+                    val preview = CameraPreview.Builder().build().also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                    val imageAnalysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also {
+                            it.setAnalyzer(analysisExecutor, analyzer)
+                        }
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .build()
+
+                    provider.unbindAll()
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_FRONT_CAMERA,
+                        preview,
+                        imageAnalysis,
+                        capture
+                    )
+                    latestOnCameraError(null)
+                    latestOnImageCaptureReady(capture)
+                } catch (e: Exception) {
+                    latestOnImageCaptureReady(null)
+                    latestOnCameraError("Unable to start front camera preview.")
+                }
+            },
+            ContextCompat.getMainExecutor(context)
+        )
+
+        onDispose {
+            isDisposed = true
+            latestOnImageCaptureReady(null)
+            boundProvider?.unbindAll()
+            analyzer.close()
+            analysisExecutor.shutdown()
+        }
+    }
+
+    AndroidView(
+        factory = { previewView },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun CameraPermissionFallback(
+    isPermanentlyDenied: Boolean,
+    onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = "Camera access required",
+            style = MaterialTheme.typography.titleMedium,
+            color = GupitWhite,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "GUPIT uses your front camera for on-device face detection so you can frame a clean portrait before analysis.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = GupitMutedText,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(20.dp))
         Button(
-            onClick = onCapturePlaceholder,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp),
+            onClick = if (isPermanentlyDenied) onOpenSettings else onRequestPermission,
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = GupitWhite,
@@ -106,7 +571,7 @@ fun ScanScreen(
             )
         ) {
             Text(
-                text = "Capture",
+                text = if (isPermanentlyDenied) "Open Settings" else "Allow Camera",
                 style = MaterialTheme.typography.labelLarge
             )
         }
@@ -114,12 +579,81 @@ fun ScanScreen(
 }
 
 @Composable
-private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
+private fun CameraErrorState(message: String) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = "Camera unavailable",
+            style = MaterialTheme.typography.titleMedium,
+            color = GupitWhite,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = GupitMutedText,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun StatusPill(
+    text: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = if (highlighted) {
+            GupitSurfaceElevated.copy(alpha = 0.92f)
+        } else {
+            GupitBlack.copy(alpha = 0.78f)
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (highlighted) GupitSoftWhite.copy(alpha = 0.65f) else GupitBorder
+        )
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (highlighted) GupitWhite else GupitSoftWhite,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun ViewfinderOverlay(
+    faceStatus: FaceDetectionStatus,
+    modifier: Modifier = Modifier
+) {
+    val isReady = faceStatus == FaceDetectionStatus.SingleFaceReady
+    val bracketColor by animateColorAsState(
+        targetValue = if (isReady) GupitWhite else GupitSoftWhite.copy(alpha = 0.7f),
+        label = "viewfinderBracketColor"
+    )
+    val ovalColor by animateColorAsState(
+        targetValue = if (isReady) {
+            GupitSoftWhite.copy(alpha = 0.9f)
+        } else {
+            GupitMutedText.copy(alpha = 0.45f)
+        },
+        label = "viewfinderOvalColor"
+    )
+
     Canvas(modifier = modifier.padding(24.dp)) {
         val bracketLength = size.minDimension * 0.12f
-        val strokeWidth = 2.dp.toPx()
+        val strokeWidth = if (isReady) 2.5.dp.toPx() else 2.dp.toPx()
 
-        // Corner viewfinder brackets
         val corners = listOf(
             // Top-left
             Offset(0f, bracketLength) to Offset(0f, 0f),
@@ -137,7 +671,7 @@ private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
 
         corners.forEach { (start, end) ->
             drawLine(
-                color = GupitSoftWhite.copy(alpha = 0.7f),
+                color = bracketColor,
                 start = start,
                 end = end,
                 strokeWidth = strokeWidth,
@@ -145,7 +679,6 @@ private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
             )
         }
 
-        // Centered face oval guide
         val ovalWidth = (size.width * 0.56f).coerceAtMost(size.height * 0.48f)
         val ovalHeight = ovalWidth * 1.32f
         val ovalTopLeft = Offset(
@@ -154,7 +687,7 @@ private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
         )
 
         drawOval(
-            color = GupitMutedText.copy(alpha = 0.45f),
+            color = ovalColor,
             topLeft = ovalTopLeft,
             size = Size(ovalWidth, ovalHeight),
             style = Stroke(
@@ -165,10 +698,87 @@ private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
     }
 }
 
+private fun decodeOrientedImageBitmap(
+    file: File,
+    maxDimensionPx: Int = 1920
+): ImageBitmap? {
+    return try {
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOptions)
+        if (boundsOptions.outWidth <= 0 || boundsOptions.outHeight <= 0) {
+            return null
+        }
+
+        var sampleSize = 1
+        val maxSide = maxOf(boundsOptions.outWidth, boundsOptions.outHeight)
+        while (maxSide / sampleSize > maxDimensionPx) {
+            sampleSize *= 2
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions) ?: return null
+
+        val orientation = ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> Unit
+        }
+
+        val oriented = if (!matrix.isIdentity) {
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
+                if (it !== decoded) {
+                    decoded.recycle()
+                }
+            }
+        } else {
+            decoded
+        }
+        oriented.asImageBitmap()
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun Context.openAppSettings() {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", packageName, null)
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    startActivity(intent)
+}
+
 @Preview(showBackground = true, backgroundColor = 0xFF0A0A0A)
 @Composable
 private fun ScanScreenPreview() {
     GUPITTheme {
-        ScanScreen(onCapturePlaceholder = {})
+        ScanScreen()
     }
 }
