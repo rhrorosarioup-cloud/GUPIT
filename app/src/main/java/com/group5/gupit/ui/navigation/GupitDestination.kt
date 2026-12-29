@@ -20,4 +20,8 @@ enum class GupitDestination(
             Scan -> GupitIcons.Scan
             Saved -> GupitIcons.Saved
         }
+
+    companion object {
+        const val RESULTS_ROUTE = "results"
+    }
 }

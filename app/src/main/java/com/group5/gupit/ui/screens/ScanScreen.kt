@@ -25,6 +25,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,9 +35,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -100,7 +103,12 @@ private data class CapturedPhoto(
  */
 @Composable
 fun ScanScreen(
+    isAnalyzing: Boolean = false,
+    analysisError: String? = null,
+    isAnalysisErrorRetryable: Boolean = false,
+    onDismissAnalysisError: () -> Unit = {},
     onPhotoConfirmed: (File) -> Unit = {},
+    scanResetToken: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -185,6 +193,15 @@ fun ScanScreen(
         }
     }
 
+    LaunchedEffect(scanResetToken) {
+        if (scanResetToken > 0) {
+            capturedPhoto?.file?.delete()
+            capturedPhoto = null
+            faceStatus = FaceDetectionStatus.NoFace
+            captureError = null
+        }
+    }
+
     val viewfinderShape = RoundedCornerShape(20.dp)
     val canCapture = hasCameraPermission &&
         capturedPhoto == null &&
@@ -248,12 +265,30 @@ fun ScanScreen(
                             contentScale = ContentScale.Crop
                         )
                         StatusPill(
-                            text = "Photo captured",
-                            highlighted = true,
+                            text = when {
+                                isAnalyzing -> "Analyzing photo"
+                                analysisError != null -> "Analysis interrupted"
+                                else -> "Photo captured"
+                            },
+                            highlighted = isAnalyzing || analysisError == null,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 16.dp)
                         )
+
+                        if (isAnalyzing) {
+                            AnalysisLoadingOverlay(
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (analysisError != null) {
+                            AnalysisErrorCard(
+                                message = analysisError,
+                                isRetryable = isAnalysisErrorRetryable,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(16.dp)
+                            )
+                        }
                     }
 
                     !hasCameraPermission -> {
@@ -324,17 +359,26 @@ fun ScanScreen(
 
         val activePhoto = capturedPhoto
         if (activePhoto != null) {
+            val primaryLabel = when {
+                isAnalyzing -> "Analyzing..."
+                analysisError != null && isAnalysisErrorRetryable -> "Retry"
+                else -> "Use Photo"
+            }
+            val primaryEnabled = !isAnalyzing && (analysisError == null || isAnalysisErrorRetryable)
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedButton(
                     onClick = {
+                        onDismissAnalysisError()
                         activePhoto.file.delete()
                         capturedPhoto = null
                         faceStatus = FaceDetectionStatus.NoFace
                         captureError = null
                     },
+                    enabled = !isAnalyzing,
                     modifier = Modifier
                         .weight(1f)
                         .height(54.dp),
@@ -342,7 +386,9 @@ fun ScanScreen(
                     border = BorderStroke(1.dp, GupitBorder),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = GupitSurface,
-                        contentColor = GupitWhite
+                        contentColor = GupitWhite,
+                        disabledContainerColor = GupitSurface,
+                        disabledContentColor = GupitMutedText
                     )
                 ) {
                     Text(
@@ -353,17 +399,20 @@ fun ScanScreen(
 
                 Button(
                     onClick = { onPhotoConfirmed(activePhoto.file) },
+                    enabled = primaryEnabled,
                     modifier = Modifier
                         .weight(1f)
                         .height(54.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = GupitWhite,
-                        contentColor = GupitBlack
+                        contentColor = GupitBlack,
+                        disabledContainerColor = GupitSurfaceElevated,
+                        disabledContentColor = GupitMutedText
                     )
                 ) {
                     Text(
-                        text = "Use Photo",
+                        text = primaryLabel,
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -600,6 +649,79 @@ private fun CameraErrorState(message: String) {
             color = GupitMutedText,
             textAlign = TextAlign.Center
         )
+    }
+}
+
+@Composable
+private fun AnalysisLoadingOverlay(
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .background(GupitBlack.copy(alpha = 0.78f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = GupitSurface.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, GupitBorder)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(32.dp),
+                    color = GupitWhite,
+                    trackColor = GupitBorder,
+                    strokeWidth = 2.5.dp
+                )
+                Text(
+                    text = "Analyzing proportions",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = GupitWhite,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "Evaluating face shape, hair texture, and tailored cuts...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = GupitMutedText,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnalysisErrorCard(
+    message: String,
+    isRetryable: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = GupitBlack.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, GupitSoftWhite.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = if (isRetryable) "CONNECTION ISSUE" else "PHOTO NEEDS RETAKE",
+                style = MaterialTheme.typography.labelSmall,
+                color = GupitSoftWhite
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = GupitWhite
+            )
+        }
     }
 }
 
