@@ -30,11 +30,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.group5.gupit.data.HairstyleDetails
 import com.group5.gupit.data.SavedHairstyle
+import com.group5.gupit.ui.components.BarberNotesSection
 import com.group5.gupit.ui.components.GupitIcons
+import com.group5.gupit.ui.components.HairstyleReferenceBlueprint
 import com.group5.gupit.ui.theme.GUPITTheme
 import com.group5.gupit.ui.theme.GupitBlack
 import com.group5.gupit.ui.theme.GupitBorder
@@ -57,6 +60,7 @@ fun SavedScreen(
     deletingIds: Set<String> = emptySet(),
     onRefresh: () -> Unit = {},
     onDelete: (String) -> Unit = {},
+    onCopyBarberNotes: (String, String) -> Unit = { _, _ -> },
     onStartScan: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -165,7 +169,7 @@ fun SavedScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(bottom = 16.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     if (errorMessage != null) {
@@ -184,7 +188,8 @@ fun SavedScreen(
                         SavedHairstyleCard(
                             saved = saved,
                             isDeleting = deletingIds.contains(saved.id),
-                            onDelete = { onDelete(saved.id) }
+                            onDelete = { onDelete(saved.id) },
+                            onCopyBarberNotes = onCopyBarberNotes
                         )
                     }
                 }
@@ -343,7 +348,7 @@ private fun SavedEmptyStateCard(
                     Icon(
                         imageVector = GupitIcons.Saved,
                         contentDescription = null,
-                        tint = GupitSoftWhite,
+                        tint = GupitWhite,
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -352,25 +357,30 @@ private fun SavedEmptyStateCard(
             Spacer(modifier = Modifier.height(18.dp))
 
             Text(
-                text = "No saved hairstyles yet",
+                text = "No saved styles yet",
                 style = MaterialTheme.typography.titleMedium,
                 color = GupitWhite,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "Complete a face scan to explore recommended cuts and save looks for later.",
+                text = "Scan your face to save tailored cuts.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = GupitMutedText,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
             Button(
                 onClick = onStartScan,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = GupitWhite,
@@ -390,7 +400,8 @@ private fun SavedEmptyStateCard(
 private fun SavedHairstyleCard(
     saved: SavedHairstyle,
     isDeleting: Boolean,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onCopyBarberNotes: (String, String) -> Unit
 ) {
     val details = saved.hairstyle
     val title = details?.name?.takeIf { it.isNotBlank() } ?: formatFallbackId(saved.hairstyleId)
@@ -405,6 +416,11 @@ private fun SavedHairstyleCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            HairstyleReferenceBlueprint(
+                imageUrl = details?.imageUrl,
+                styleName = title
+            )
+
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = title,
@@ -444,28 +460,11 @@ private fun SavedHairstyleCard(
             }
 
             if (saved.barberNotes.isNotBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = GupitSurfaceVariant,
-                    border = BorderStroke(1.dp, GupitBorder)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "BARBER NOTES",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GupitSoftWhite
-                        )
-                        Text(
-                            text = saved.barberNotes,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = GupitWhite
-                        )
-                    }
-                }
+                BarberNotesSection(
+                    styleName = title,
+                    barberNotes = saved.barberNotes,
+                    onCopyNotes = onCopyBarberNotes
+                )
             }
 
             OutlinedButton(

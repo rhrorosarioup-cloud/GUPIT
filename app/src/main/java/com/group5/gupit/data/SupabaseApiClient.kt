@@ -9,6 +9,7 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -68,16 +69,19 @@ class SupabaseApiClient(
         }
 
     /**
-     * Sends a Base64-encoded portrait image to `POST /functions/v1/gupit-analyze`.
+     * Sends a Base64-encoded portrait image and optional preference filters to
+     * `POST /functions/v1/gupit-analyze`.
      */
     suspend fun analyzeFace(
         imageBase64: String,
-        mimeType: String = "image/jpeg"
+        mimeType: String = "image/jpeg",
+        preferences: ScanPreferences = ScanPreferences()
     ): AnalyzeResponse = withContext(Dispatchers.IO) {
         requireConfig()
         val payload = JSONObject().apply {
             put("imageBase64", imageBase64)
             put("mimeType", mimeType)
+            buildPreferencesJson(preferences)?.let { put("preferences", it) }
         }.toString()
 
         executeAuthenticatedWithRetry { session ->
@@ -90,7 +94,45 @@ class SupabaseApiClient(
                 readTimeoutMs = ANALYZE_READ_TIMEOUT_MS
             )
             if (response.statusCode !in 200..299) {
-                throw mapAnalyzeError(response.statusCode, response.body)
+                throw mapAnalyzeError(response.statusCode, response.body, isProfileOverride = false)
+            }
+            parseAnalyzeResponse(response.body)
+        }
+    }
+
+    /**
+     * Re-ranks hairstyle recommendations via `POST /functions/v1/gupit-analyze` using a manual
+     * [ProfileOverride] payload (no image upload, skips Stage 1 vision extraction).
+     */
+    suspend fun analyzeWithProfileOverride(
+        profileOverride: ProfileOverride,
+        preferences: ScanPreferences = ScanPreferences()
+    ): AnalyzeResponse = withContext(Dispatchers.IO) {
+        requireConfig()
+        val payload = JSONObject().apply {
+            put(
+                "profileOverride",
+                JSONObject().apply {
+                    put("face_shape", profileOverride.faceShape.trim().lowercase(Locale.US))
+                    put("hair_type", profileOverride.hairType.trim().lowercase(Locale.US))
+                    put("hair_density", profileOverride.hairDensity.trim().lowercase(Locale.US))
+                    put("forehead", profileOverride.forehead.trim().lowercase(Locale.US))
+                }
+            )
+            buildPreferencesJson(preferences)?.let { put("preferences", it) }
+        }.toString()
+
+        executeAuthenticatedWithRetry { session ->
+            val response = executeHttp(
+                method = "POST",
+                urlString = "$baseUrl/functions/v1/gupit-analyze",
+                headers = authenticatedHeaders(session, includeJsonContentType = true),
+                body = payload,
+                connectTimeoutMs = ANALYZE_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = ANALYZE_READ_TIMEOUT_MS
+            )
+            if (response.statusCode !in 200..299) {
+                throw mapAnalyzeError(response.statusCode, response.body, isProfileOverride = true)
             }
             parseAnalyzeResponse(response.body)
         }
@@ -103,7 +145,7 @@ class SupabaseApiClient(
         requireConfig()
         val endpoint = "$baseUrl/rest/v1/saved_hairstyles" +
             "?select=id,user_id,hairstyle_id,barber_notes,created_at," +
-            "hairstyles(id,name,length,maintenance,description,styling_tips)" +
+            "hairstyles(id,name,length,maintenance,description,styling_tips,image_url)" +
             "&order=created_at.desc"
 
         executeAuthenticatedWithRetry { session ->
@@ -404,6 +446,8 @@ class SupabaseApiClient(
                             maintenance = item.optNonNullString("maintenance"),
                             description = item.optNonNullString("description"),
                             stylingTips = item.optNonNullString("stylingTips"),
+                            imageUrl = item.optNullableString("image_url")
+                                ?: item.optNullableString("imageUrl"),
                             matchScore = item.optInt("matchScore", 0).coerceIn(0, 100),
                             whyItFits = item.optNonNullString("whyItFits"),
                             barberNotes = item.optNonNullString("barberNotes")
@@ -493,7 +537,8 @@ class SupabaseApiClient(
                 length = hs.optNonNullString("length"),
                 maintenance = hs.optNonNullString("maintenance"),
                 description = hs.optNonNullString("description"),
-                stylingTips = hs.optNonNullString("styling_tips")
+                stylingTips = hs.optNonNullString("styling_tips"),
+                imageUrl = hs.optNullableString("image_url")
             )
         }
 
@@ -507,7 +552,11 @@ class SupabaseApiClient(
         )
     }
 
-    private fun mapAnalyzeError(statusCode: Int, body: String): GupitApiException {
+    private fun mapAnalyzeError(
+        statusCode: Int,
+        body: String,
+        isProfileOverride: Boolean = false
+    ): GupitApiException {
         val errorObj = runCatching { JSONObject(body).optJSONObject("error") }.getOrNull()
         val code = errorObj?.optNonNullString("code")?.ifBlank { null }
         val serverMessage = errorObj?.optNonNullString("message")?.ifBlank { null }
@@ -550,8 +599,11 @@ class SupabaseApiClient(
                 code == "INVALID_IMAGE" || code == "INVALID_PAYLOAD" || code == "PAYLOAD_TOO_LARGE" ->
                 GupitApiException(
                     kind = GupitErrorKind.INVALID_IMAGE,
-                    userMessage = serverMessage
-                        ?: "Photo could not be processed. Please retake a clear front-facing photo.",
+                    userMessage = serverMessage ?: if (isProfileOverride) {
+                        "Profile selection could not be processed. Please try again."
+                    } else {
+                        "Photo could not be processed. Please retake a clear front-facing photo."
+                    },
                     retryable = false,
                     httpStatus = statusCode,
                     errorCode = code
@@ -567,7 +619,11 @@ class SupabaseApiClient(
 
             else -> GupitApiException(
                 kind = GupitErrorKind.UNEXPECTED,
-                userMessage = serverMessage ?: "Unable to analyze photo right now. Please try again.",
+                userMessage = serverMessage ?: if (isProfileOverride) {
+                    "Unable to update recommendations right now. Please try again."
+                } else {
+                    "Unable to analyze photo right now. Please try again."
+                },
                 retryable = false,
                 httpStatus = statusCode,
                 errorCode = code
@@ -670,8 +726,23 @@ class SupabaseApiClient(
         return output.toString(StandardCharsets.UTF_8.name())
     }
 
+    private fun buildPreferencesJson(preferences: ScanPreferences): JSONObject? {
+        if (!preferences.hasActiveFilters) return null
+        return JSONObject().apply {
+            preferences.preferredLength.apiValue?.let { put("preferredLength", it) }
+            preferences.maintenance.apiValue?.let { put("maintenance", it) }
+        }
+    }
+
     private fun JSONObject.optNonNullString(key: String): String =
         if (has(key) && !isNull(key)) optString(key, "") else ""
+
+    private fun JSONObject.optNullableString(key: String): String? =
+        if (has(key) && !isNull(key)) {
+            optString(key, "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
 
     companion object {
         private const val ANALYZE_CONNECT_TIMEOUT_MS = 15_000

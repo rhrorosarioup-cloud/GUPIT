@@ -10,32 +10,49 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.group5.gupit.data.AnalyzeResponse
 import com.group5.gupit.data.FaceAnalysis
 import com.group5.gupit.data.HairstyleRecommendation
+import com.group5.gupit.data.ProfileTrait
+import com.group5.gupit.ui.components.AnalysisProgressCard
+import com.group5.gupit.ui.components.BarberNotesSection
 import com.group5.gupit.ui.components.GupitIcons
+import com.group5.gupit.ui.components.HairstyleReferenceBlueprint
 import com.group5.gupit.ui.theme.GUPITTheme
 import com.group5.gupit.ui.theme.GupitBlack
 import com.group5.gupit.ui.theme.GupitBorder
@@ -51,16 +68,32 @@ import kotlin.math.roundToInt
 /**
  * Displays extracted face/hair traits and ranked hairstyle recommendations with save actions.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ResultsScreen(
     analyzeResponse: AnalyzeResponse?,
+    isProfileAdjusted: Boolean = false,
+    isUpdatingRecommendations: Boolean = false,
     savedHairstyleIds: Set<String> = emptySet(),
     savingHairstyleIds: Set<String> = emptySet(),
     onBack: () -> Unit = {},
     onNewScan: () -> Unit = {},
+    onProfileTraitSelected: (ProfileTrait, String) -> Unit = { _, _ -> },
     onSaveHairstyle: (HairstyleRecommendation) -> Unit = {},
+    onCopyBarberNotes: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
+    // Keep the last non-null result rendered during pop transitions after shared state is cleared.
+    var displayedResponse by remember { mutableStateOf(analyzeResponse) }
+    if (analyzeResponse != null) {
+        displayedResponse = analyzeResponse
+    }
+
+    var editingTrait by remember { mutableStateOf<ProfileTrait?>(null) }
+    if (isUpdatingRecommendations && editingTrait != null) {
+        editingTrait = null
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -73,7 +106,8 @@ fun ResultsScreen(
 
         Spacer(modifier = Modifier.height(18.dp))
 
-        if (analyzeResponse == null) {
+        val activeResponse = displayedResponse
+        if (activeResponse == null) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -91,7 +125,12 @@ fun ResultsScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 item(key = "analysis_summary") {
-                    FaceAnalysisSummaryCard(analysis = analyzeResponse.analysis)
+                    FaceAnalysisSummaryCard(
+                        analysis = activeResponse.analysis,
+                        isProfileAdjusted = isProfileAdjusted,
+                        isEditingEnabled = !isUpdatingRecommendations,
+                        onEditTrait = { trait -> editingTrait = trait }
+                    )
                 }
 
                 item(key = "recommendations_header") {
@@ -110,8 +149,14 @@ fun ResultsScreen(
                     }
                 }
 
+                if (isUpdatingRecommendations) {
+                    item(key = "recommendations_updating") {
+                        RecommendationsUpdatingBanner()
+                    }
+                }
+
                 itemsIndexed(
-                    items = analyzeResponse.recommendations,
+                    items = activeResponse.recommendations,
                     key = { index, item -> "${item.id}_$index" }
                 ) { index, recommendation ->
                     RecommendationCard(
@@ -119,9 +164,33 @@ fun ResultsScreen(
                         recommendation = recommendation,
                         isSaved = savedHairstyleIds.contains(recommendation.id),
                         isSaving = savingHairstyleIds.contains(recommendation.id),
-                        onSave = { onSaveHairstyle(recommendation) }
+                        saveEnabled = !isUpdatingRecommendations,
+                        onSave = { onSaveHairstyle(recommendation) },
+                        onCopyBarberNotes = onCopyBarberNotes,
+                        modifier = Modifier.alpha(if (isUpdatingRecommendations) 0.45f else 1f)
                     )
                 }
+            }
+
+            val activeTrait = editingTrait
+            if (activeTrait != null) {
+                val currentValue = when (activeTrait) {
+                    ProfileTrait.FACE_SHAPE -> activeResponse.analysis.faceShape
+                    ProfileTrait.HAIR_TYPE -> activeResponse.analysis.hairType
+                    ProfileTrait.HAIR_DENSITY -> activeResponse.analysis.hairDensity
+                    ProfileTrait.FOREHEAD -> activeResponse.analysis.foreheadHeight
+                }
+                ProfileTraitPickerSheet(
+                    trait = activeTrait,
+                    currentValue = currentValue,
+                    onDismiss = { editingTrait = null },
+                    onSelectOption = { selected ->
+                        editingTrait = null
+                        if (!selected.equals(currentValue.trim(), ignoreCase = true)) {
+                            onProfileTraitSelected(activeTrait, selected)
+                        }
+                    }
+                )
             }
         }
     }
@@ -134,10 +203,11 @@ private fun ResultsHeader(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -167,7 +237,9 @@ private fun ResultsHeader(
                 Text(
                     text = "Style Results",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = GupitWhite
+                    color = GupitWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -191,7 +263,12 @@ private fun ResultsHeader(
 }
 
 @Composable
-private fun FaceAnalysisSummaryCard(analysis: FaceAnalysis) {
+private fun FaceAnalysisSummaryCard(
+    analysis: FaceAnalysis,
+    isProfileAdjusted: Boolean,
+    isEditingEnabled: Boolean,
+    onEditTrait: (ProfileTrait) -> Unit
+) {
     val confidencePercent = (analysis.confidence * 100.0).roundToInt().coerceIn(0, 100)
 
     Surface(
@@ -217,12 +294,15 @@ private fun FaceAnalysisSummaryCard(analysis: FaceAnalysis) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = GupitSurfaceElevated,
-                    border = BorderStroke(1.dp, GupitBorder)
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isProfileAdjusted) GupitSoftWhite.copy(alpha = 0.45f) else GupitBorder
+                    )
                 ) {
                     Text(
-                        text = "$confidencePercent% confidence",
+                        text = if (isProfileAdjusted) "Adjusted" else "$confidencePercent% confidence",
                         style = MaterialTheme.typography.labelMedium,
-                        color = GupitSoftWhite,
+                        color = if (isProfileAdjusted) GupitWhite else GupitSoftWhite,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -235,13 +315,17 @@ private fun FaceAnalysisSummaryCard(analysis: FaceAnalysis) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 TraitTile(
-                    label = "FACE SHAPE",
+                    label = ProfileTrait.FACE_SHAPE.label,
                     value = formatTraitLabel(analysis.faceShape),
+                    enabled = isEditingEnabled,
+                    onClick = { onEditTrait(ProfileTrait.FACE_SHAPE) },
                     modifier = Modifier.weight(1f)
                 )
                 TraitTile(
-                    label = "HAIR TYPE",
+                    label = ProfileTrait.HAIR_TYPE.label,
                     value = formatTraitLabel(analysis.hairType),
+                    enabled = isEditingEnabled,
+                    onClick = { onEditTrait(ProfileTrait.HAIR_TYPE) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -251,13 +335,17 @@ private fun FaceAnalysisSummaryCard(analysis: FaceAnalysis) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 TraitTile(
-                    label = "HAIR DENSITY",
+                    label = ProfileTrait.HAIR_DENSITY.label,
                     value = formatTraitLabel(analysis.hairDensity),
+                    enabled = isEditingEnabled,
+                    onClick = { onEditTrait(ProfileTrait.HAIR_DENSITY) },
                     modifier = Modifier.weight(1f)
                 )
                 TraitTile(
-                    label = "FOREHEAD",
+                    label = ProfileTrait.FOREHEAD.label,
                     value = formatTraitLabel(analysis.foreheadHeight),
+                    enabled = isEditingEnabled,
+                    onClick = { onEditTrait(ProfileTrait.FOREHEAD) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -269,9 +357,13 @@ private fun FaceAnalysisSummaryCard(analysis: FaceAnalysis) {
 private fun TraitTile(
     label: String,
     value: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
+        onClick = onClick,
+        enabled = enabled,
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
         color = GupitSurfaceVariant,
@@ -281,16 +373,134 @@ private fun TraitTile(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = GupitMutedText
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GupitMutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = GupitIcons.Edit,
+                    contentDescription = "Edit $label",
+                    tint = GupitMutedText.copy(alpha = if (enabled) 0.85f else 0.4f),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleMedium,
-                color = GupitWhite
+                color = GupitWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun RecommendationsUpdatingBanner() {
+    AnalysisProgressCard(compact = true)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfileTraitPickerSheet(
+    trait: ProfileTrait,
+    currentValue: String,
+    onDismiss: () -> Unit,
+    onSelectOption: (String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GupitSurface,
+        contentColor = GupitWhite,
+        scrimColor = GupitBlack.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = GupitBorder)
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "EDIT PROFILE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GupitMutedText
+                )
+                Text(
+                    text = trait.sheetTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = GupitWhite
+                )
+                Text(
+                    text = "Select an option to refresh your Top 3 recommendations.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = GupitMutedText
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = GupitBorder)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                trait.options.forEach { option ->
+                    val isSelected = currentValue.trim().equals(option, ignoreCase = true)
+                    Surface(
+                        onClick = { onSelectOption(option) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) GupitSurfaceElevated else GupitSurfaceVariant,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isSelected) GupitWhite else GupitBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = formatTraitLabel(option),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (isSelected) GupitWhite else GupitSoftWhite
+                            )
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = GupitIcons.Check,
+                                    contentDescription = "Selected",
+                                    tint = GupitWhite,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -301,10 +511,13 @@ private fun RecommendationCard(
     recommendation: HairstyleRecommendation,
     isSaved: Boolean,
     isSaving: Boolean,
-    onSave: () -> Unit
+    saveEnabled: Boolean,
+    onSave: () -> Unit,
+    onCopyBarberNotes: (String, String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = GupitSurface,
         border = BorderStroke(1.dp, GupitBorder)
@@ -313,36 +526,12 @@ private fun RecommendationCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = GupitWhite
-                ) {
-                    Text(
-                        text = "#0$rank",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = GupitBlack,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = GupitSurfaceElevated,
-                    border = BorderStroke(1.dp, GupitBorder)
-                ) {
-                    Text(
-                        text = "${recommendation.matchScore}% match",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = GupitWhite,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                    )
-                }
-            }
+            HairstyleReferenceBlueprint(
+                imageUrl = recommendation.imageUrl,
+                styleName = recommendation.name,
+                rankLabel = "#0$rank",
+                matchLabel = "${recommendation.matchScore}% match"
+            )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -396,28 +585,11 @@ private fun RecommendationCard(
             }
 
             if (recommendation.barberNotes.isNotBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = GupitSurfaceVariant,
-                    border = BorderStroke(1.dp, GupitBorder)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "BARBER NOTES",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GupitSoftWhite
-                        )
-                        Text(
-                            text = recommendation.barberNotes,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = GupitWhite
-                        )
-                    }
-                }
+                BarberNotesSection(
+                    styleName = recommendation.name,
+                    barberNotes = recommendation.barberNotes,
+                    onCopyNotes = onCopyBarberNotes
+                )
             }
 
             if (isSaved) {
@@ -449,7 +621,7 @@ private fun RecommendationCard(
             } else {
                 Button(
                     onClick = onSave,
-                    enabled = !isSaving,
+                    enabled = saveEnabled && !isSaving,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),

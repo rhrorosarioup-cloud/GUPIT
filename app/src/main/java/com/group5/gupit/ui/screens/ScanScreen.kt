@@ -19,13 +19,26 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview as CameraPreview
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,10 +49,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -67,6 +82,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -77,6 +93,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.group5.gupit.camera.FaceDetectionAnalyzer
 import com.group5.gupit.camera.FaceDetectionStatus
+import com.group5.gupit.data.HairLengthPreference
+import com.group5.gupit.data.MaintenancePreference
+import com.group5.gupit.data.ScanPreferences
+import com.group5.gupit.ui.components.AnalysisProgressCard
+import com.group5.gupit.ui.components.GupitIcons
 import com.group5.gupit.ui.theme.GUPITTheme
 import com.group5.gupit.ui.theme.GupitBlack
 import com.group5.gupit.ui.theme.GupitBorder
@@ -84,6 +105,7 @@ import com.group5.gupit.ui.theme.GupitMutedText
 import com.group5.gupit.ui.theme.GupitSoftWhite
 import com.group5.gupit.ui.theme.GupitSurface
 import com.group5.gupit.ui.theme.GupitSurfaceElevated
+import com.group5.gupit.ui.theme.GupitSurfaceVariant
 import com.group5.gupit.ui.theme.GupitWhite
 import java.io.File
 import java.util.concurrent.Executors
@@ -106,6 +128,8 @@ fun ScanScreen(
     isAnalyzing: Boolean = false,
     analysisError: String? = null,
     isAnalysisErrorRetryable: Boolean = false,
+    preferences: ScanPreferences = ScanPreferences(),
+    onPreferencesChange: (ScanPreferences) -> Unit = {},
     onDismissAnalysisError: () -> Unit = {},
     onPhotoConfirmed: (File) -> Unit = {},
     scanResetToken: Int = 0,
@@ -199,6 +223,8 @@ fun ScanScreen(
             capturedPhoto = null
             faceStatus = FaceDetectionStatus.NoFace
             captureError = null
+            cameraError = null
+            isCapturing = false
         }
     }
 
@@ -212,7 +238,7 @@ fun ScanScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 24.dp),
+            .padding(start = 24.dp, top = 18.dp, end = 24.dp, bottom = 22.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column {
@@ -221,13 +247,13 @@ fun ScanScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = GupitMutedText
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = if (capturedPhoto != null) "Review photo" else "Center your face",
                 style = MaterialTheme.typography.headlineMedium,
                 color = GupitWhite
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = if (capturedPhoto != null) {
                     "Check framing and lighting before continuing."
@@ -239,7 +265,7 @@ fun ScanScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Surface(
             modifier = Modifier
@@ -355,9 +381,20 @@ fun ScanScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         val activePhoto = capturedPhoto
+        if (activePhoto == null) {
+            PreScanPreferencesCard(
+                preferences = preferences,
+                onPreferencesChange = onPreferencesChange
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+        } else if (preferences.hasActiveFilters) {
+            ActivePreferencesSummaryBar(preferences = preferences)
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
         if (activePhoto != null) {
             val primaryLabel = when {
                 isAnalyzing -> "Analyzing..."
@@ -377,6 +414,7 @@ fun ScanScreen(
                         capturedPhoto = null
                         faceStatus = FaceDetectionStatus.NoFace
                         captureError = null
+                        cameraError = null
                     },
                     enabled = !isAnalyzing,
                     modifier = Modifier
@@ -497,6 +535,189 @@ fun ScanScreen(
 }
 
 @Composable
+private fun PreScanPreferencesCard(
+    preferences: ScanPreferences,
+    onPreferencesChange: (ScanPreferences) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isExpanded by remember { mutableStateOf(true) }
+    val summaryText = buildPreferencesSummary(preferences)
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = GupitSurface,
+        border = BorderStroke(1.dp, GupitBorder)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { isExpanded = !isExpanded }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "PREFERENCES",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GupitMutedText
+                    )
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (preferences.hasActiveFilters) GupitWhite else GupitMutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Icon(
+                    imageVector = if (isExpanded) GupitIcons.ChevronUp else GupitIcons.ChevronDown,
+                    contentDescription = if (isExpanded) "Collapse preferences" else "Expand preferences",
+                    tint = GupitMutedText,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = isExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    HorizontalDivider(thickness = 1.dp, color = GupitBorder)
+
+                    PreferenceChipRow(
+                        label = "LENGTH",
+                        options = HairLengthPreference.entries,
+                        selected = preferences.preferredLength,
+                        labelOf = { it.label },
+                        onSelect = { selected ->
+                            onPreferencesChange(preferences.copy(preferredLength = selected))
+                        }
+                    )
+
+                    PreferenceChipRow(
+                        label = "MAINTENANCE",
+                        options = MaintenancePreference.entries,
+                        selected = preferences.maintenance,
+                        labelOf = { it.label },
+                        onSelect = { selected ->
+                            onPreferencesChange(preferences.copy(maintenance = selected))
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> PreferenceChipRow(
+    label: String,
+    options: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = GupitMutedText
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selected
+                Surface(
+                    onClick = { onSelect(option) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) GupitWhite else GupitSurfaceVariant,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isSelected) GupitWhite else GupitBorder
+                    )
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = labelOf(option),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isSelected) GupitBlack else GupitSoftWhite,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActivePreferencesSummaryBar(
+    preferences: ScanPreferences,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = GupitSurface,
+        border = BorderStroke(1.dp, GupitBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "FILTERS",
+                style = MaterialTheme.typography.labelSmall,
+                color = GupitMutedText
+            )
+            Text(
+                text = buildPreferencesSummary(preferences),
+                style = MaterialTheme.typography.labelMedium,
+                color = GupitWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun buildPreferencesSummary(preferences: ScanPreferences): String {
+    if (!preferences.hasActiveFilters) return "Optional"
+    val parts = buildList {
+        if (preferences.preferredLength != HairLengthPreference.ANY) {
+            add("Length: ${preferences.preferredLength.label}")
+        }
+        if (preferences.maintenance != MaintenancePreference.ANY) {
+            add("Maintenance: ${preferences.maintenance.label}")
+        }
+    }
+    return parts.joinToString(" · ")
+}
+
+@Composable
 private fun CameraPreviewContent(
     onFaceStatusChanged: (FaceDetectionStatus) -> Unit,
     onImageCaptureReady: (ImageCapture?) -> Unit,
@@ -524,10 +745,14 @@ private fun CameraPreviewContent(
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var isDisposed = false
         var boundProvider: ProcessCameraProvider? = null
+        var boundImageAnalysis: ImageAnalysis? = null
+        var boundUseCases: Array<UseCase> = emptyArray()
 
         cameraProviderFuture.addListener(
             {
-                if (isDisposed) return@addListener
+                if (isDisposed || lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+                    return@addListener
+                }
                 try {
                     val provider = cameraProviderFuture.get()
                     boundProvider = provider
@@ -559,6 +784,8 @@ private fun CameraPreviewContent(
                         imageAnalysis,
                         capture
                     )
+                    boundImageAnalysis = imageAnalysis
+                    boundUseCases = arrayOf(preview, imageAnalysis, capture)
                     latestOnCameraError(null)
                     latestOnImageCaptureReady(capture)
                 } catch (e: Exception) {
@@ -572,7 +799,11 @@ private fun CameraPreviewContent(
         onDispose {
             isDisposed = true
             latestOnImageCaptureReady(null)
-            boundProvider?.unbindAll()
+            latestOnFaceStatusChanged(FaceDetectionStatus.NoFace)
+            boundImageAnalysis?.clearAnalyzer()
+            if (boundUseCases.isNotEmpty()) {
+                boundProvider?.unbind(*boundUseCases)
+            }
             analyzer.close()
             analysisExecutor.shutdown()
         }
@@ -658,40 +889,11 @@ private fun AnalysisLoadingOverlay(
 ) {
     Box(
         modifier = modifier
-            .background(GupitBlack.copy(alpha = 0.78f))
-            .padding(24.dp),
+            .background(GupitBlack.copy(alpha = 0.84f))
+            .padding(20.dp),
         contentAlignment = Alignment.Center
     ) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = GupitSurface.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, GupitBorder)
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(32.dp),
-                    color = GupitWhite,
-                    trackColor = GupitBorder,
-                    strokeWidth = 2.5.dp
-                )
-                Text(
-                    text = "Analyzing proportions",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = GupitWhite,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = "Evaluating face shape, hair texture, and tailored cuts...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = GupitMutedText,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
+        AnalysisProgressCard(compact = false)
     }
 }
 
@@ -731,25 +933,66 @@ private fun StatusPill(
     highlighted: Boolean,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = if (highlighted) {
-            GupitSurfaceElevated.copy(alpha = 0.92f)
+    val containerColor by animateColorAsState(
+        targetValue = if (highlighted) {
+            GupitSurfaceElevated.copy(alpha = 0.94f)
         } else {
-            GupitBlack.copy(alpha = 0.78f)
+            GupitBlack.copy(alpha = 0.82f)
         },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (highlighted) GupitSoftWhite.copy(alpha = 0.65f) else GupitBorder
-        )
+        animationSpec = tween(durationMillis = 220),
+        label = "statusPillContainerColor"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (highlighted) GupitWhite.copy(alpha = 0.75f) else GupitBorder,
+        animationSpec = tween(durationMillis = 220),
+        label = "statusPillBorderColor"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (highlighted) GupitWhite else GupitSoftWhite,
+        animationSpec = tween(durationMillis = 220),
+        label = "statusPillContentColor"
+    )
+    val dotColor by animateColorAsState(
+        targetValue = if (highlighted) GupitWhite else GupitMutedText,
+        animationSpec = tween(durationMillis = 220),
+        label = "statusPillDotColor"
+    )
+
+    Surface(
+        modifier = modifier.animateContentSize(animationSpec = tween(durationMillis = 220)),
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        border = BorderStroke(width = 1.dp, color = borderColor)
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (highlighted) GupitWhite else GupitSoftWhite,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            AnimatedContent(
+                targetState = text,
+                transitionSpec = {
+                    (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 4 }) togetherWith
+                        (fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 4 }) using
+                        SizeTransform(clip = false)
+                },
+                label = "statusPillText"
+            ) { animatedText ->
+                Text(
+                    text = animatedText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
@@ -760,35 +1003,51 @@ private fun ViewfinderOverlay(
 ) {
     val isReady = faceStatus == FaceDetectionStatus.SingleFaceReady
     val bracketColor by animateColorAsState(
-        targetValue = if (isReady) GupitWhite else GupitSoftWhite.copy(alpha = 0.7f),
+        targetValue = if (isReady) GupitWhite else GupitWhite.copy(alpha = 0.82f),
+        animationSpec = tween(durationMillis = 220),
         label = "viewfinderBracketColor"
     )
     val ovalColor by animateColorAsState(
         targetValue = if (isReady) {
-            GupitSoftWhite.copy(alpha = 0.9f)
+            GupitWhite.copy(alpha = 0.88f)
         } else {
             GupitMutedText.copy(alpha = 0.45f)
         },
+        animationSpec = tween(durationMillis = 220),
         label = "viewfinderOvalColor"
     )
+    val bracketExpansion by animateFloatAsState(
+        targetValue = if (isReady) 0f else 1f,
+        animationSpec = tween(durationMillis = 220),
+        label = "viewfinderBracketExpansion"
+    )
 
-    Canvas(modifier = modifier.padding(24.dp)) {
-        val bracketLength = size.minDimension * 0.12f
+    Canvas(modifier = modifier.padding(20.dp)) {
+        val frameWidth = (size.width * 0.70f).coerceAtMost(size.height * 0.56f)
+        val frameHeight = (frameWidth * 1.32f).coerceAtMost(size.height * 0.80f)
+        val expandPx = 4.dp.toPx() * bracketExpansion
+
+        val left = ((size.width - frameWidth) / 2f) - expandPx
+        val top = ((size.height - frameHeight) / 2f) - expandPx
+        val right = left + frameWidth + (expandPx * 2f)
+        val bottom = top + frameHeight + (expandPx * 2f)
+
+        val bracketLength = (frameWidth * 0.14f).coerceIn(18.dp.toPx(), 28.dp.toPx())
         val strokeWidth = if (isReady) 2.5.dp.toPx() else 2.dp.toPx()
 
         val corners = listOf(
-            // Top-left
-            Offset(0f, bracketLength) to Offset(0f, 0f),
-            Offset(0f, 0f) to Offset(bracketLength, 0f),
-            // Top-right
-            Offset(size.width - bracketLength, 0f) to Offset(size.width, 0f),
-            Offset(size.width, 0f) to Offset(size.width, bracketLength),
-            // Bottom-right
-            Offset(size.width, size.height - bracketLength) to Offset(size.width, size.height),
-            Offset(size.width, size.height) to Offset(size.width - bracketLength, size.height),
-            // Bottom-left
-            Offset(bracketLength, size.height) to Offset(0f, size.height),
-            Offset(0f, size.height) to Offset(0f, size.height - bracketLength)
+            // Top-left bracket around face guide frame
+            Offset(left, top + bracketLength) to Offset(left, top),
+            Offset(left, top) to Offset(left + bracketLength, top),
+            // Top-right bracket around face guide frame
+            Offset(right - bracketLength, top) to Offset(right, top),
+            Offset(right, top) to Offset(right, top + bracketLength),
+            // Bottom-right bracket around face guide frame
+            Offset(right, bottom - bracketLength) to Offset(right, bottom),
+            Offset(right, bottom) to Offset(right - bracketLength, bottom),
+            // Bottom-left bracket around face guide frame
+            Offset(left + bracketLength, bottom) to Offset(left, bottom),
+            Offset(left, bottom) to Offset(left, bottom - bracketLength)
         )
 
         corners.forEach { (start, end) ->
@@ -797,12 +1056,13 @@ private fun ViewfinderOverlay(
                 start = start,
                 end = end,
                 strokeWidth = strokeWidth,
-                cap = StrokeCap.Round
+                cap = StrokeCap.Square
             )
         }
 
-        val ovalWidth = (size.width * 0.56f).coerceAtMost(size.height * 0.48f)
-        val ovalHeight = ovalWidth * 1.32f
+        val ovalInset = 14.dp.toPx()
+        val ovalWidth = (frameWidth - ovalInset * 2f).coerceAtLeast(1f)
+        val ovalHeight = (frameHeight - ovalInset * 2f).coerceAtLeast(1f)
         val ovalTopLeft = Offset(
             x = (size.width - ovalWidth) / 2f,
             y = (size.height - ovalHeight) / 2f
@@ -813,8 +1073,8 @@ private fun ViewfinderOverlay(
             topLeft = ovalTopLeft,
             size = Size(ovalWidth, ovalHeight),
             style = Stroke(
-                width = 1.5.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+                width = if (isReady) 1.5.dp.toPx() else 1.25.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 9f), 0f)
             )
         )
     }

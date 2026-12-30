@@ -17,9 +17,10 @@ import kotlinx.coroutines.withContext
  */
 object ImagePayloadEncoder {
     private const val MAX_DIMENSION_PX = 1024
+    private const val PREFERRED_MIN_DIMENSION_PX = 768
     private const val MIN_DIMENSION_PX = 128
     private const val MAX_JPEG_BYTES = 1_048_576 // 1 MiB safety margin under 1.5 MiB backend limit
-    private val QUALITY_STEPS = intArrayOf(82, 72, 60, 50)
+    private val QUALITY_STEPS = intArrayOf(85, 78, 70, 60)
     private val FALLBACK_SCALE_QUALITY_STEPS = intArrayOf(60, 50)
 
     /**
@@ -181,6 +182,17 @@ object ImagePayloadEncoder {
         }
 
         var latestBytes = ByteArray(0)
+        if (maxOf(current.width, current.height) > PREFERRED_MIN_DIMENSION_PX) {
+            current = downscaleIfLargerThan(current, PREFERRED_MIN_DIMENSION_PX)
+            onBitmapReplaced(current)
+            for (quality in QUALITY_STEPS) {
+                latestBytes = compressJpeg(current, quality, stream)
+                if (latestBytes.size <= MAX_JPEG_BYTES) {
+                    return latestBytes
+                }
+            }
+        }
+
         repeat(4) {
             val minSide = minOf(current.width, current.height)
             if (minSide <= MIN_DIMENSION_PX) {

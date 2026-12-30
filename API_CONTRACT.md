@@ -1,4 +1,4 @@
-# GUPIT — Backend API Contract (Milestone 4 Reference)
+# GUPIT — Backend API Contract (Milestone 5A Reference)
 
 Base URL: `https://<project-ref>.supabase.co`
 
@@ -19,12 +19,15 @@ Base URL: `https://<project-ref>.supabase.co`
 
 ### Payload Limits & Constraints
 - Raw HTTP body: `<= 2,500,000` bytes (`413 PAYLOAD_TOO_LARGE`).
-- Decoded image bytes: `> 0` (`400 INVALID_IMAGE` if empty/`0`-byte) and `<= 1,572,864` bytes / 1.5 MiB (`413 PAYLOAD_TOO_LARGE`).
+- Two request modes are supported:
+  1. **Full photo analysis** (`imageBase64` required): runs Stage 1 vision extraction (`MEDIA_RESOLUTION_HIGH`) → Postgres `hairstyles` filter → Stage 2 ranking.
+  2. **Fast profile-override re-rank** (`profileOverride` provided, no image required): skips Stage 1 vision extraction completely and runs only the Postgres `hairstyles` filter → Stage 2 ranking (`GEMINI_RANK_MODEL`, defaulting to `gemini-3.5-flash-lite`), returning the exact same `200 OK` Style Results JSON shape (`analysis.confidence` is `1`).
+- Decoded image bytes (photo analysis mode): `> 0` (`400 INVALID_IMAGE` if empty/`0`-byte) and `<= 1,572,864` bytes / 1.5 MiB (`413 PAYLOAD_TOO_LARGE`).
 - Supported `mimeType`: `"image/jpeg"` (default), `"image/png"`, `"image/webp"` (magic bytes must match `mimeType`, else `400 INVALID_IMAGE`).
-- `imageBase64`: raw base64 or `data:image/(jpeg|png|webp);base64,...` data URI (must match `mimeType` if both are supplied; corrupt/non-image base64 returns `400 INVALID_IMAGE`).
+- `imageBase64` (alias `image_base64`): raw base64 or `data:image/(jpeg|png|webp);base64,...` data URI (must match `mimeType` if both are supplied; corrupt/non-image base64 returns `400 INVALID_IMAGE`).
 - `preferences.notes`: control, format/bidi, and `<>` characters stripped, trimmed, capped at `160` characters.
 
-### Request JSON
+### Request JSON (Full Photo Analysis)
 ```json
 {
   "imageBase64": "<base64_or_data_uri>",
@@ -38,10 +41,32 @@ Base URL: `https://<project-ref>.supabase.co`
 }
 ```
 
+### Request JSON (Fast Profile-Override Re-Rank — No Image Required)
+```json
+{
+  "profileOverride": {
+    "face_shape": "square",
+    "hair_type": "straight",
+    "hair_density": "thick",
+    "forehead": "average"
+  },
+  "preferences": {
+    "preferredLength": "short",
+    "maintenance": "low",
+    "notes": "Keep sides clean for office"
+  }
+}
+```
+
 - `preferences` and all its fields are optional.
-- Enums:
-  - `preferredLength`: `"short" | "medium" | "long"`
-  - `maintenance`: `"low" | "medium" | "high"`
+- When `profileOverride` is supplied, `imageBase64` / `image_base64` is not required and Stage 1 vision extraction is skipped. All four `profileOverride` fields are required (camelCase aliases `faceShape`, `hairType`, `hairDensity`, `foreheadHeight` are also accepted):
+  - `face_shape`: `"oval" | "round" | "square" | "oblong" | "heart" | "diamond" | "triangle"`
+  - `hair_type`: `"straight" | "wavy" | "curly" | "coily"`
+  - `hair_density`: `"thin" | "medium" | "thick"`
+  - `forehead`: `"low" | "average" | "high"`
+- Preference enums (applied as soft filters in the Postgres `hairstyles` query with automatic fallback to relaxed/unfiltered tiers if fewer than 3 hairstyles match):
+  - `preferredLength`: `"short" | "medium" | "long"` (omit when `"Any"` is selected)
+  - `maintenance`: `"low" | "medium" | "high"` (omit when `"Any"` is selected)
   - `hairTypeOverride`: `"straight" | "wavy" | "curly" | "coily"`
 
 ### Success Response (`200 OK`)
@@ -62,6 +87,7 @@ Base URL: `https://<project-ref>.supabase.co`
       "maintenance": "low",
       "description": "Point-cut 1.5 to 2 inch top with natural forward texture...",
       "stylingTips": "Work a pea-sized amount of matte clay into towel-dried hair...",
+      "image_url": "https://<project-ref>.supabase.co/storage/v1/object/public/hairstyle-blueprints/textured-crop.png",
       "matchScore": 94,
       "whyItFits": "Balances your oval proportions and highlights natural wave texture.",
       "barberNotes": "Ask for a #1.5 to #0.5 mid taper fade with 1.5 inches point-cut on top."
@@ -75,7 +101,7 @@ Base URL: `https://<project-ref>.supabase.co`
 - `analysis.hairDensity`: `"thin" | "medium" | "thick"`
 - `analysis.foreheadHeight`: `"low" | "average" | "high"`
 - `analysis.confidence`: number in `[0.0, 1.0]`
-- `recommendations`: up to 3 items, hydrated from `public.hairstyles` with integer `matchScore` in `[0, 100]`.
+- `recommendations`: up to 3 items, hydrated from `public.hairstyles` (including nullable `image_url: string | null`) with integer `matchScore` in `[0, 100]` for both full photo scans and `profileOverride` re-ranks.
 
 ### Error Responses
 All errors follow:
@@ -108,7 +134,7 @@ All errors follow:
 Public read-only catalog (`SELECT` only for `anon` and `authenticated`; `INSERT`/`UPDATE`/`DELETE` revoked).
 
 - **List / filter catalog**:
-  `GET /rest/v1/hairstyles?select=id,name,face_shapes,hair_types,length,maintenance,description,styling_tips&order=name.asc`
+  `GET /rest/v1/hairstyles?select=id,name,face_shapes,hair_types,length,maintenance,description,styling_tips,image_url&order=name.asc`
 - **Array containment filters (GIN-indexed)**:
   `GET /rest/v1/hairstyles?face_shapes=cs.{oval}&hair_types=cs.{wavy}`
 
@@ -119,7 +145,7 @@ Public read-only catalog (`SELECT` only for `anon` and `authenticated`; `INSERT`
 Strict per-user RLS (`(select auth.uid()) = user_id`). `anon` has no access; `authenticated` has `SELECT`, `INSERT`, and `DELETE` only (`UPDATE` is revoked).
 
 - **List user's saved looks (newest first)**:
-  `GET /rest/v1/saved_hairstyles?select=id,user_id,hairstyle_id,barber_notes,created_at,hairstyles(id,name,length,maintenance,description,styling_tips)&order=created_at.desc`
+  `GET /rest/v1/saved_hairstyles?select=id,user_id,hairstyle_id,barber_notes,created_at,hairstyles(id,name,length,maintenance,description,styling_tips,image_url)&order=created_at.desc`
 - **Save a hairstyle**:
   `POST /rest/v1/saved_hairstyles` with header `Prefer: return=representation` (`barber_notes` must be `<= 2000` characters)
   ```json
@@ -139,8 +165,10 @@ Strict per-user RLS (`(select auth.uid()) = user_id`). `anon` has no access; `au
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (sent via `x-goog-api-key` header) |
-| `GEMINI_VISION_MODEL` | No | `gemini-helium` | Stage 1 vision trait extraction model |
-| `GEMINI_RANK_MODEL` | No | `gemini-3.5-flash-lite` | Stage 3 candidate ranking & barber notes model |
+| `GEMINI_PRIMARY_MODEL` | No | `gemini-helium` | Default primary Gemini model tried first across all stages |
+| `GEMINI_FALLBACK_MODEL` | No | `gemini-3.5-flash-lite` | Automatic fallback model used on transient errors (429, quota, 5xx, timeout) |
+| `GEMINI_VISION_MODEL` | No | `GEMINI_PRIMARY_MODEL` (`gemini-helium`) | Optional Stage 1 vision primary model override |
+| `GEMINI_RANK_MODEL` | No | `GEMINI_PRIMARY_MODEL` (`gemini-helium`) in photo mode; `gemini-3.5-flash-lite` in `profileOverride` re-rank mode | Optional Stage 2 ranking primary model override |
 | `ALLOWED_ORIGIN` | No | `*` | CORS `Access-Control-Allow-Origin` value |
 | `SUPABASE_URL` | Auto (Supabase) | — | Supabase project URL for auth & PostgREST |
 | `SUPABASE_ANON_KEY` / `SUPABASE_PUBLISHABLE_KEY` | Auto (Supabase) | — | Public key paired with caller JWT in `supabase.auth.getUser(token)` |

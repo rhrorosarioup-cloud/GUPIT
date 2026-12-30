@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.GUPIT" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.GUPIT" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/gupit_black</item>
+        <item name="android:colorBackground">@color/gupit_black</item>
+        <item name="android:statusBarColor">@color/gupit_black</item>
+        <item name="android:navigationBarColor">@color/gupit_black</item>
+    </style>
+
+    <style name="Theme.Gupit.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/gupit_black</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.GUPIT</item>
+    </style>
 </resources>

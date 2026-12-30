@@ -19,6 +19,10 @@ object GupitIcons {
     private var _trash: ImageVector? = null
     private var _check: ImageVector? = null
     private var _refresh: ImageVector? = null
+    private var _edit: ImageVector? = null
+    private var _copy: ImageVector? = null
+    private var _chevronDown: ImageVector? = null
+    private var _chevronUp: ImageVector? = null
 
     val Home: ImageVector
         get() = _home ?: buildStrokeIcon("GupitHome") {
@@ -178,6 +182,84 @@ object GupitIcons {
                 lineTo(13.7f, 7.4f)
             }
         }.also { _refresh = it }
+
+    val Edit: ImageVector
+        get() = _edit ?: buildStrokeIcon("GupitEdit") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(15.72f, 6.16f)
+                lineTo(17.84f, 8.28f)
+                moveTo(17.836f, 4.047f)
+                lineTo(19.953f, 6.164f)
+                lineTo(8.5f, 17.617f)
+                lineTo(4.5f, 19.5f)
+                lineTo(6.383f, 15.5f)
+                close()
+            }
+        }.also { _edit = it }
+
+    val Copy: ImageVector
+        get() = _copy ?: buildStrokeIcon("GupitCopy") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Front sheet
+                moveTo(9.5f, 9f)
+                lineTo(18.5f, 9f)
+                quadTo(19.5f, 9f, 19.5f, 10f)
+                lineTo(19.5f, 19f)
+                quadTo(19.5f, 20f, 18.5f, 20f)
+                lineTo(9.5f, 20f)
+                quadTo(8.5f, 20f, 8.5f, 19f)
+                lineTo(8.5f, 10f)
+                quadTo(8.5f, 9f, 9.5f, 9f)
+                close()
+                // Back sheet outline
+                moveTo(6f, 15f)
+                lineTo(5.5f, 15f)
+                quadTo(4.5f, 15f, 4.5f, 14f)
+                lineTo(4.5f, 5f)
+                quadTo(4.5f, 4f, 5.5f, 4f)
+                lineTo(14.5f, 4f)
+                quadTo(15.5f, 4f, 15.5f, 5f)
+                lineTo(15.5f, 6f)
+            }
+        }.also { _copy = it }
+
+    val ChevronDown: ImageVector
+        get() = _chevronDown ?: buildStrokeIcon("GupitChevronDown") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(6.5f, 9.5f)
+                lineTo(12f, 15f)
+                lineTo(17.5f, 9.5f)
+            }
+        }.also { _chevronDown = it }
+
+    val ChevronUp: ImageVector
+        get() = _chevronUp ?: buildStrokeIcon("GupitChevronUp") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(6.5f, 14.5f)
+                lineTo(12f, 9f)
+                lineTo(17.5f, 14.5f)
+            }
+        }.also { _chevronUp = it }
 
     private inline fun buildStrokeIcon(
         name: String,

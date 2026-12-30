@@ -1,5 +1,9 @@
 package com.group5.gupit.ui.navigation
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -40,7 +44,10 @@ import com.group5.gupit.data.GupitApiException
 import com.group5.gupit.data.HairstyleDetails
 import com.group5.gupit.data.HairstyleRecommendation
 import com.group5.gupit.data.ImagePayloadEncoder
+import com.group5.gupit.data.ProfileOverride
+import com.group5.gupit.data.ProfileTrait
 import com.group5.gupit.data.SavedHairstyle
+import com.group5.gupit.data.ScanPreferences
 import com.group5.gupit.data.SupabaseApiClient
 import com.group5.gupit.data.SupabaseSessionStore
 import com.group5.gupit.ui.screens.HomeScreen
@@ -53,7 +60,9 @@ import com.group5.gupit.ui.theme.GupitSurface
 import com.group5.gupit.ui.theme.GupitSurfaceVariant
 import com.group5.gupit.ui.theme.GupitWhite
 import java.io.File
+import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -82,10 +91,15 @@ fun GupitApp(
     }
 
     var latestAnalyzeResponse by remember { mutableStateOf<AnalyzeResponse?>(null) }
+    var scanPreferences by remember { mutableStateOf(ScanPreferences()) }
     var isAnalyzing by remember { mutableStateOf(false) }
+    var isReanalyzing by remember { mutableStateOf(false) }
+    var isProfileAdjusted by remember { mutableStateOf(false) }
     var analysisError by remember { mutableStateOf<String?>(null) }
     var isAnalysisErrorRetryable by remember { mutableStateOf(false) }
     var scanResetToken by remember { mutableIntStateOf(0) }
+    var activeAnalysisJob by remember { mutableStateOf<Job?>(null) }
+    var activeReanalyzeJob by remember { mutableStateOf<Job?>(null) }
 
     var savedHairstyles by remember { mutableStateOf<List<SavedHairstyle>>(emptyList()) }
     var isSavedLoading by remember { mutableStateOf(false) }
@@ -102,6 +116,23 @@ fun GupitApp(
                 duration = SnackbarDuration.Short
             )
         }
+    }
+
+    fun copyBarberNotes(styleName: String, barberNotes: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard != null) {
+            val formattedText = buildString {
+                val trimmedName = styleName.trim()
+                val trimmedNotes = barberNotes.trim()
+                if (trimmedName.isNotEmpty()) {
+                    append(trimmedName)
+                    if (trimmedNotes.isNotEmpty()) append('\n')
+                }
+                append(trimmedNotes)
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("Barber Notes", formattedText))
+        }
+        showTransientMessage("Barber notes copied")
     }
 
     fun refreshSavedHairstyles() {
@@ -125,6 +156,75 @@ fun GupitApp(
         }
     }
 
+    fun resetScanSession() {
+        activeAnalysisJob?.cancel()
+        activeAnalysisJob = null
+        activeReanalyzeJob?.cancel()
+        activeReanalyzeJob = null
+        latestAnalyzeResponse = null
+        scanPreferences = ScanPreferences()
+        isAnalyzing = false
+        isReanalyzing = false
+        isProfileAdjusted = false
+        analysisError = null
+        isAnalysisErrorRetryable = false
+        scanResetToken += 1
+    }
+
+    fun navigateToFreshScan() {
+        resetScanSession()
+        val poppedToScan = navController.popBackStack(
+            route = GupitDestination.Scan.route,
+            inclusive = false
+        )
+        if (!poppedToScan) {
+            navController.navigate(GupitDestination.Scan.route) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = false
+                }
+                launchSingleTop = true
+                restoreState = false
+            }
+        }
+    }
+
+    fun navigateToTab(destination: GupitDestination) {
+        val activeRoute = navController.currentDestination?.route
+        if (activeRoute == destination.route) return
+
+        if (destination == GupitDestination.Scan) {
+            if (activeRoute == GupitDestination.RESULTS_ROUTE) {
+                navigateToFreshScan()
+            } else {
+                resetScanSession()
+                navController.navigate(GupitDestination.Scan.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        saveState = activeRoute != GupitDestination.RESULTS_ROUTE &&
+                            activeRoute != GupitDestination.Scan.route
+                    }
+                    launchSingleTop = true
+                    restoreState = false
+                }
+            }
+            return
+        }
+
+        val leavingResults = activeRoute == GupitDestination.RESULTS_ROUTE
+        if (leavingResults) {
+            resetScanSession()
+        }
+        val shouldSaveCurrentState = !leavingResults &&
+            activeRoute != GupitDestination.Scan.route
+
+        navController.navigate(destination.route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = shouldSaveCurrentState
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
     fun analyzePhoto(photoFile: File) {
         val client = apiClient ?: return
         if (isAnalyzing) return
@@ -132,13 +232,20 @@ fun GupitApp(
         analysisError = null
         isAnalysisErrorRetryable = false
 
-        coroutineScope.launch {
+        val preferencesSnapshot = scanPreferences
+        val job = coroutineScope.launch {
             try {
                 val base64 = ImagePayloadEncoder.encode(photoFile)
-                val response = client.analyzeFace(base64)
+                val response = client.analyzeFace(
+                    imageBase64 = base64,
+                    preferences = preferencesSnapshot
+                )
+                activeReanalyzeJob?.cancel()
+                activeReanalyzeJob = null
                 latestAnalyzeResponse = response
+                isProfileAdjusted = false
+                isReanalyzing = false
                 photoFile.delete()
-                scanResetToken += 1
                 isAnalyzing = false
 
                 if (!hasLoadedSavedOnce && !isSavedLoading) {
@@ -156,6 +263,7 @@ fun GupitApp(
                     launchSingleTop = true
                 }
             } catch (e: CancellationException) {
+                isAnalyzing = false
                 throw e
             } catch (e: GupitApiException) {
                 isAnalyzing = false
@@ -165,8 +273,77 @@ fun GupitApp(
                 isAnalyzing = false
                 analysisError = "Something went wrong while analyzing your photo. Please try again."
                 isAnalysisErrorRetryable = true
+            } finally {
+                if (activeAnalysisJob === coroutineContext[Job]) {
+                    activeAnalysisJob = null
+                }
             }
         }
+        activeAnalysisJob = job
+    }
+
+    fun updateProfileTrait(trait: ProfileTrait, newValue: String) {
+        val client = apiClient ?: return
+        val previousResponse = latestAnalyzeResponse ?: return
+        if (isReanalyzing) return
+
+        val normalizedValue = newValue.trim().lowercase(Locale.US)
+        val currentValue = when (trait) {
+            ProfileTrait.FACE_SHAPE -> previousResponse.analysis.faceShape
+            ProfileTrait.HAIR_TYPE -> previousResponse.analysis.hairType
+            ProfileTrait.HAIR_DENSITY -> previousResponse.analysis.hairDensity
+            ProfileTrait.FOREHEAD -> previousResponse.analysis.foreheadHeight
+        }
+        if (currentValue.trim().equals(normalizedValue, ignoreCase = true)) return
+
+        val previousAdjusted = isProfileAdjusted
+        val updatedAnalysis = when (trait) {
+            ProfileTrait.FACE_SHAPE -> previousResponse.analysis.copy(faceShape = normalizedValue)
+            ProfileTrait.HAIR_TYPE -> previousResponse.analysis.copy(hairType = normalizedValue)
+            ProfileTrait.HAIR_DENSITY -> previousResponse.analysis.copy(hairDensity = normalizedValue)
+            ProfileTrait.FOREHEAD -> previousResponse.analysis.copy(foreheadHeight = normalizedValue)
+        }
+        val override = ProfileOverride(
+            faceShape = updatedAnalysis.faceShape,
+            hairType = updatedAnalysis.hairType,
+            hairDensity = updatedAnalysis.hairDensity,
+            forehead = updatedAnalysis.foreheadHeight
+        )
+
+        latestAnalyzeResponse = previousResponse.copy(analysis = updatedAnalysis)
+        isProfileAdjusted = true
+        isReanalyzing = true
+
+        val preferencesSnapshot = scanPreferences
+        val job = coroutineScope.launch {
+            try {
+                val updatedResponse = client.analyzeWithProfileOverride(
+                    profileOverride = override,
+                    preferences = preferencesSnapshot
+                )
+                latestAnalyzeResponse = updatedResponse
+                isProfileAdjusted = true
+                isReanalyzing = false
+            } catch (e: CancellationException) {
+                isReanalyzing = false
+                throw e
+            } catch (e: GupitApiException) {
+                latestAnalyzeResponse = previousResponse
+                isProfileAdjusted = previousAdjusted
+                isReanalyzing = false
+                showTransientMessage(e.userMessage)
+            } catch (_: Exception) {
+                latestAnalyzeResponse = previousResponse
+                isProfileAdjusted = previousAdjusted
+                isReanalyzing = false
+                showTransientMessage("Could not update recommendations. Please try again.")
+            } finally {
+                if (activeReanalyzeJob === coroutineContext[Job]) {
+                    activeReanalyzeJob = null
+                }
+            }
+        }
+        activeReanalyzeJob = job
     }
 
     fun saveRecommendedHairstyle(recommendation: HairstyleRecommendation) {
@@ -191,7 +368,8 @@ fun GupitApp(
                             length = recommendation.length,
                             maintenance = recommendation.maintenance,
                             description = recommendation.description,
-                            stylingTips = recommendation.stylingTips
+                            stylingTips = recommendation.stylingTips,
+                            imageUrl = recommendation.imageUrl
                         )
                     )
                 }
@@ -262,7 +440,7 @@ fun GupitApp(
                     currentDestination?.hierarchy?.any { it.route == destination.route } == true
                 },
                 onSelect = { destination ->
-                    navController.navigateToDestination(destination)
+                    navigateToTab(destination)
                 }
             )
         }
@@ -277,7 +455,7 @@ fun GupitApp(
             composable(GupitDestination.Home.route) {
                 HomeScreen(
                     onStartScan = {
-                        navController.navigateToDestination(GupitDestination.Scan)
+                        navigateToTab(GupitDestination.Scan)
                     }
                 )
             }
@@ -286,6 +464,10 @@ fun GupitApp(
                     isAnalyzing = isAnalyzing,
                     analysisError = analysisError,
                     isAnalysisErrorRetryable = isAnalysisErrorRetryable,
+                    preferences = scanPreferences,
+                    onPreferencesChange = { updated ->
+                        scanPreferences = updated
+                    },
                     onDismissAnalysisError = {
                         analysisError = null
                         isAnalysisErrorRetryable = false
@@ -297,21 +479,29 @@ fun GupitApp(
                 )
             }
             composable(GupitDestination.RESULTS_ROUTE) {
+                BackHandler {
+                    navigateToFreshScan()
+                }
                 ResultsScreen(
                     analyzeResponse = latestAnalyzeResponse,
+                    isProfileAdjusted = isProfileAdjusted,
+                    isUpdatingRecommendations = isReanalyzing,
                     savedHairstyleIds = savedHairstyles.mapTo(mutableSetOf()) { it.hairstyleId },
                     savingHairstyleIds = savingHairstyleIds,
                     onBack = {
-                        navController.popBackStack()
+                        navigateToFreshScan()
                     },
                     onNewScan = {
-                        analysisError = null
-                        isAnalysisErrorRetryable = false
-                        scanResetToken += 1
-                        navController.navigateToDestination(GupitDestination.Scan)
+                        navigateToFreshScan()
+                    },
+                    onProfileTraitSelected = { trait, selectedOption ->
+                        updateProfileTrait(trait, selectedOption)
                     },
                     onSaveHairstyle = { recommendation ->
                         saveRecommendedHairstyle(recommendation)
+                    },
+                    onCopyBarberNotes = { styleName, barberNotes ->
+                        copyBarberNotes(styleName, barberNotes)
                     }
                 )
             }
@@ -327,8 +517,11 @@ fun GupitApp(
                     onDelete = { savedRowId ->
                         deleteSavedHairstyle(savedRowId)
                     },
+                    onCopyBarberNotes = { styleName, barberNotes ->
+                        copyBarberNotes(styleName, barberNotes)
+                    },
                     onStartScan = {
-                        navController.navigateToDestination(GupitDestination.Scan)
+                        navigateToTab(GupitDestination.Scan)
                     }
                 )
             }
@@ -374,15 +567,5 @@ private fun GupitBottomBar(
                 )
             }
         }
-    }
-}
-
-private fun NavHostController.navigateToDestination(destination: GupitDestination) {
-    navigate(destination.route) {
-        popUpTo(graph.findStartDestination().id) {
-            saveState = true
-        }
-        launchSingleTop = true
-        restoreState = true
     }
 }

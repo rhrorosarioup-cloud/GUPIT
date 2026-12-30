@@ -12,6 +12,85 @@ data class FaceAnalysis(
 )
 
 /**
+ * Editable face and hair profile traits matching the exact enum values in `API_CONTRACT.md`.
+ */
+enum class ProfileTrait(
+    val label: String,
+    val sheetTitle: String,
+    val options: List<String>
+) {
+    FACE_SHAPE(
+        label = "FACE SHAPE",
+        sheetTitle = "Face Shape",
+        options = listOf("oval", "round", "square", "oblong", "heart", "diamond", "triangle")
+    ),
+    HAIR_TYPE(
+        label = "HAIR TYPE",
+        sheetTitle = "Hair Type",
+        options = listOf("straight", "wavy", "curly", "coily")
+    ),
+    HAIR_DENSITY(
+        label = "HAIR DENSITY",
+        sheetTitle = "Hair Density",
+        options = listOf("thin", "medium", "thick")
+    ),
+    FOREHEAD(
+        label = "FOREHEAD",
+        sheetTitle = "Forehead",
+        options = listOf("low", "average", "high")
+    )
+}
+
+/**
+ * Manually adjusted profile traits sent via `profileOverride` to re-rank recommendations
+ * without re-uploading a photo or re-running vision extraction.
+ */
+data class ProfileOverride(
+    val faceShape: String,
+    val hairType: String,
+    val hairDensity: String,
+    val forehead: String
+)
+
+/**
+ * Optional pre-scan hair length preference matching `API_CONTRACT.md` (`Any` omits the filter).
+ */
+enum class HairLengthPreference(
+    val label: String,
+    val apiValue: String?
+) {
+    ANY(label = "Any", apiValue = null),
+    SHORT(label = "Short", apiValue = "short"),
+    MEDIUM(label = "Medium", apiValue = "medium"),
+    LONG(label = "Long", apiValue = "long")
+}
+
+/**
+ * Optional pre-scan maintenance preference matching `API_CONTRACT.md` (`Any` omits the filter).
+ */
+enum class MaintenancePreference(
+    val label: String,
+    val apiValue: String?
+) {
+    ANY(label = "Any", apiValue = null),
+    LOW(label = "Low", apiValue = "low"),
+    MEDIUM(label = "Medium", apiValue = "medium"),
+    HIGH(label = "High", apiValue = "high")
+}
+
+/**
+ * Pre-scan preference filters forwarded as soft filters to `gupit-analyze`.
+ */
+data class ScanPreferences(
+    val preferredLength: HairLengthPreference = HairLengthPreference.ANY,
+    val maintenance: MaintenancePreference = MaintenancePreference.ANY
+) {
+    val hasActiveFilters: Boolean
+        get() = preferredLength != HairLengthPreference.ANY ||
+            maintenance != MaintenancePreference.ANY
+}
+
+/**
  * Ranked hairstyle recommendation hydrated from the catalog with personalized fit copy.
  */
 data class HairstyleRecommendation(
@@ -21,6 +100,7 @@ data class HairstyleRecommendation(
     val maintenance: String,
     val description: String,
     val stylingTips: String,
+    val imageUrl: String? = null,
     val matchScore: Int,
     val whyItFits: String,
     val barberNotes: String
@@ -43,7 +123,8 @@ data class HairstyleDetails(
     val length: String,
     val maintenance: String,
     val description: String,
-    val stylingTips: String
+    val stylingTips: String,
+    val imageUrl: String? = null
 )
 
 /**
