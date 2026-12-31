@@ -96,6 +96,8 @@ data class ScanPreferences(
 data class HairstyleRecommendation(
     val id: String,
     val name: String,
+    val localAlias: String = "",
+    val barberScriptTl: String = "",
     val length: String,
     val maintenance: String,
     val description: String,
@@ -120,6 +122,8 @@ data class AnalyzeResponse(
 data class HairstyleDetails(
     val id: String,
     val name: String,
+    val localAlias: String = "",
+    val barberScriptTl: String = "",
     val length: String,
     val maintenance: String,
     val description: String,

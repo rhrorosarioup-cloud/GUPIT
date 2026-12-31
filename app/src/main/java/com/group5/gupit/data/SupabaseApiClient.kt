@@ -145,7 +145,7 @@ class SupabaseApiClient(
         requireConfig()
         val endpoint = "$baseUrl/rest/v1/saved_hairstyles" +
             "?select=id,user_id,hairstyle_id,barber_notes,created_at," +
-            "hairstyles(id,name,length,maintenance,description,styling_tips,image_url)" +
+            "hairstyles(id,name,local_alias,barber_script_tl,length,maintenance,description,styling_tips,image_url)" +
             "&order=created_at.desc"
 
         executeAuthenticatedWithRetry { session ->
@@ -442,6 +442,12 @@ class SupabaseApiClient(
                         HairstyleRecommendation(
                             id = item.optNonNullString("id"),
                             name = item.optNonNullString("name"),
+                            localAlias = item.optNonNullString("local_alias")
+                                .ifBlank { item.optNonNullString("localAlias") }
+                                .trim(),
+                            barberScriptTl = item.optNonNullString("barber_script_tl")
+                                .ifBlank { item.optNonNullString("barberScriptTl") }
+                                .trim(),
                             length = item.optNonNullString("length"),
                             maintenance = item.optNonNullString("maintenance"),
                             description = item.optNonNullString("description"),
@@ -534,6 +540,12 @@ class SupabaseApiClient(
             HairstyleDetails(
                 id = hs.optNonNullString("id"),
                 name = hs.optNonNullString("name"),
+                localAlias = hs.optNonNullString("local_alias")
+                    .ifBlank { hs.optNonNullString("localAlias") }
+                    .trim(),
+                barberScriptTl = hs.optNonNullString("barber_script_tl")
+                    .ifBlank { hs.optNonNullString("barberScriptTl") }
+                    .trim(),
                 length = hs.optNonNullString("length"),
                 maintenance = hs.optNonNullString("maintenance"),
                 description = hs.optNonNullString("description"),

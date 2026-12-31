@@ -1,10 +1,12 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import {
   createGeminiClient,
+  DEFAULT_GEMINI_MAX_RETRIES,
   DEFAULT_GEMINI_TIMEOUT_MS,
   FALLBACK_GEMINI_MODEL,
   GeminiApiError,
   PRIMARY_GEMINI_MODEL,
+  TERTIARY_GEMINI_MODEL,
 } from "../_shared/geminiClient.ts";
 import {
   collectCatalogCandidates,
@@ -147,7 +149,7 @@ async function fetchCandidateTier(
   let query = supabase
     .from("hairstyles")
     .select(
-      "id, name, face_shapes, hair_types, length, maintenance, description, styling_tips, image_url",
+      "id, name, local_alias, barber_script_tl, face_shapes, hair_types, length, maintenance, description, styling_tips, image_url",
     );
 
   if (filters.faceShape) {
@@ -244,11 +246,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
       );
     }
 
+    const fallbackModelsEnv = Deno.env.get("GEMINI_FALLBACK_MODELS")?.trim();
+    const fallbackModels = fallbackModelsEnv
+      ? fallbackModelsEnv.split(",").map((model) => model.trim()).filter(Boolean)
+      : [
+          Deno.env.get("GEMINI_FALLBACK_MODEL")?.trim() || FALLBACK_GEMINI_MODEL,
+          Deno.env.get("GEMINI_TERTIARY_MODEL")?.trim() || TERTIARY_GEMINI_MODEL,
+        ];
+
     const geminiClient = createGeminiClient({
       apiKey: geminiApiKey,
       primaryModel: Deno.env.get("GEMINI_PRIMARY_MODEL")?.trim() || PRIMARY_GEMINI_MODEL,
-      fallbackModel: Deno.env.get("GEMINI_FALLBACK_MODEL")?.trim() || FALLBACK_GEMINI_MODEL,
+      fallbackModels,
       timeoutMs: DEFAULT_GEMINI_TIMEOUT_MS,
+      maxRetries: DEFAULT_GEMINI_MAX_RETRIES,
     });
 
     const result = await executeAnalyzePipeline(parsedRequest, {

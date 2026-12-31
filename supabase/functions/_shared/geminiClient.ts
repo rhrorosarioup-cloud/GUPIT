@@ -1,6 +1,13 @@
-export const PRIMARY_GEMINI_MODEL = "gemini-helium";
-export const FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
-export const DEFAULT_GEMINI_TIMEOUT_MS = 20_000;
+export const PRIMARY_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const FALLBACK_GEMINI_MODEL = "gemini-3.8-flash";
+export const TERTIARY_GEMINI_MODEL = "gemini-helium";
+export const DEFAULT_GEMINI_FALLBACK_MODELS = [
+  FALLBACK_GEMINI_MODEL,
+  TERTIARY_GEMINI_MODEL,
+] as const;
+export const DEFAULT_GEMINI_TIMEOUT_MS = 15_000;
+export const DEFAULT_GEMINI_MAX_RETRIES = 2;
+export const DEFAULT_GEMINI_RETRY_DELAYS_MS = [1_000, 2_500] as const;
 
 const GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const MAX_LOG_ERROR_CHARS = 500;
@@ -19,9 +26,14 @@ export interface GeminiClientOptions {
   apiKey: string;
   primaryModel?: string;
   fallbackModel?: string;
+  fallbackModels?: readonly string[];
   timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelaysMs?: readonly number[];
   fetchImpl?: typeof fetch;
   logger?: GeminiLogger;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
 }
 
 export interface GenerateJsonRequest {
@@ -30,7 +42,9 @@ export interface GenerateJsonRequest {
   badRequestError?: GeminiBadRequestError;
   primaryModel?: string;
   fallbackModel?: string;
+  fallbackModels?: readonly string[];
   timeoutMs?: number;
+  maxRetries?: number;
 }
 
 export interface GenerateJsonResult<T = unknown> {
@@ -289,6 +303,71 @@ function classifyHttpFailure(
   });
 }
 
+function supportsThinkingLevel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.startsWith("gemini-3") || lower.includes("helium");
+}
+
+function preparePayloadForModel(
+  payload: Record<string, unknown>,
+  model: string,
+): Record<string, unknown> {
+  if (supportsThinkingLevel(model)) return payload;
+  if (!isPlainObject(payload.generationConfig)) return payload;
+  if (!("thinkingConfig" in payload.generationConfig)) return payload;
+
+  const { thinkingConfig: _omitted, ...restGenConfig } = payload.generationConfig;
+  return {
+    ...payload,
+    generationConfig: restGenConfig,
+  };
+}
+
+export function computeBackoffDelayMs(
+  retryIndex: number,
+  baseDelaysMs: readonly number[] = DEFAULT_GEMINI_RETRY_DELAYS_MS,
+  random: () => number = Math.random,
+): number {
+  const baseDelay =
+    baseDelaysMs[Math.min(retryIndex, baseDelaysMs.length - 1)] ??
+    Math.round(1_000 * Math.pow(2.5, retryIndex));
+  const boundedRandom = Math.min(1, Math.max(0, random()));
+  // Bounded randomized jitter in [0.8x, 1.2x] around each step (~1s -> 800-1200ms, ~2.5s -> 2000-3000ms)
+  const jitterFactor = 0.8 + boundedRandom * 0.4;
+  return Math.max(0, Math.round(baseDelay * jitterFactor));
+}
+
+function shouldRetrySameModel(err: GeminiApiError): boolean {
+  return err.upstreamStatus === 503 || err.upstreamStatus === 429 || err.status === 429;
+}
+
+function resolveFallbackModels(
+  explicitFallbacks: readonly string[] | undefined,
+  singleFallback: string | undefined,
+  defaultFallbacks: readonly string[],
+): string[] {
+  if (explicitFallbacks !== undefined) {
+    return explicitFallbacks.map((m) => m.trim()).filter(Boolean);
+  }
+  if (singleFallback !== undefined) {
+    const trimmed = singleFallback.trim();
+    return trimmed.length > 0 ? [trimmed] : [];
+  }
+  return [...defaultFallbacks];
+}
+
+function buildModelChain(primaryModel: string, fallbackModels: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const chain: string[] = [];
+  for (const candidate of [primaryModel, ...fallbackModels]) {
+    const trimmed = candidate.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    chain.push(trimmed);
+  }
+  return chain;
+}
+
 async function invokeModelJson(
   apiKey: string,
   model: string,
@@ -297,137 +376,170 @@ async function invokeModelJson(
   fetchImpl: typeof fetch,
 ): Promise<unknown> {
   const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(model)}:generateContent`;
+  const payloadForModel = preparePayloadForModel(request.payload, model);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, "TimeoutError"));
+  }, timeoutMs);
 
-  let response: Response;
   try {
-    response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify(request.payload),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err) {
-    if (isTimeoutError(err)) {
-      const errName = err instanceof Error ? err.name : "TimeoutError";
+    let response: Response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify(payloadForModel),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut || isTimeoutError(err)) {
+        const errName = err instanceof Error ? err.name : "TimeoutError";
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new GeminiApiError({
+          status: 503,
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Hair analysis timed out. Please try again.",
+          retryable: true,
+          transient: true,
+          model,
+          stage: request.stage,
+          reason: `timeout (${errName}: ${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
+        });
+      }
+
       const errMsg = err instanceof Error ? err.message : String(err);
       throw new GeminiApiError({
         status: 503,
         code: "UPSTREAM_UNAVAILABLE",
-        message: "Hair analysis timed out. Please try again.",
+        message: "Hair analysis service is temporarily unavailable.",
         retryable: true,
         transient: true,
         model,
         stage: request.stage,
-        reason: `timeout (${errName}: ${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
+        reason: `network_error (${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
       });
     }
 
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError({
-      status: 503,
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "Hair analysis service is temporarily unavailable.",
-      retryable: true,
-      transient: true,
-      model,
-      stage: request.stage,
-      reason: `network_error (${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
-    });
-  }
+    if (!response.ok) {
+      const rawErrorText = await response.text().catch(() => "");
+      throw classifyHttpFailure(
+        response.status,
+        rawErrorText,
+        request.stage,
+        model,
+        request.badRequestError,
+      );
+    }
 
-  if (!response.ok) {
-    const rawErrorText = await response.text().catch(() => "");
-    throw classifyHttpFailure(
-      response.status,
-      rawErrorText,
-      request.stage,
-      model,
-      request.badRequestError,
-    );
-  }
+    let data: Record<string, unknown>;
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch (err) {
+      if (timedOut || isTimeoutError(err)) {
+        const errName = err instanceof Error ? err.name : "TimeoutError";
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new GeminiApiError({
+          status: 503,
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Hair analysis timed out. Please try again.",
+          retryable: true,
+          transient: true,
+          model,
+          stage: request.stage,
+          reason: `timeout (${errName}: ${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
+        });
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError({
+        status: 503,
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "Received malformed response from analysis service.",
+        retryable: true,
+        transient: true,
+        model,
+        stage: request.stage,
+        reason: `malformed_json_envelope (${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
+        upstreamStatus: response.status,
+      });
+    }
 
-  let data: Record<string, unknown>;
-  try {
-    data = (await response.json()) as Record<string, unknown>;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError({
-      status: 503,
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "Received malformed response from analysis service.",
-      retryable: true,
-      transient: true,
-      model,
-      stage: request.stage,
-      reason: `malformed_json_envelope (${sanitizeBoundedText(errMsg, MAX_LOG_ERROR_CHARS)})`,
-      upstreamStatus: response.status,
-    });
-  }
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    const firstCandidate = isPlainObject(candidates[0]) ? candidates[0] : null;
+    const finishReason = firstCandidate && typeof firstCandidate.finishReason === "string"
+      ? firstCandidate.finishReason
+      : "unknown";
+    const promptFeedback = isPlainObject(data.promptFeedback) ? data.promptFeedback : null;
+    const blockReason = promptFeedback && typeof promptFeedback.blockReason === "string"
+      ? promptFeedback.blockReason
+      : "none";
+    const usageSummary = summarizeUsageMetadata(data.usageMetadata);
+    const content = firstCandidate && isPlainObject(firstCandidate.content)
+      ? firstCandidate.content
+      : null;
+    const parts = content && Array.isArray(content.parts) ? content.parts : [];
+    const text = parts
+      .filter((part) => isPlainObject(part) && part.thought !== true && typeof part.text === "string")
+      .map((part) => part.text as string)
+      .join("")
+      .trim();
 
-  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
-  const firstCandidate = isPlainObject(candidates[0]) ? candidates[0] : null;
-  const finishReason = firstCandidate && typeof firstCandidate.finishReason === "string"
-    ? firstCandidate.finishReason
-    : "unknown";
-  const promptFeedback = isPlainObject(data.promptFeedback) ? data.promptFeedback : null;
-  const blockReason = promptFeedback && typeof promptFeedback.blockReason === "string"
-    ? promptFeedback.blockReason
-    : "none";
-  const usageSummary = summarizeUsageMetadata(data.usageMetadata);
-  const content = firstCandidate && isPlainObject(firstCandidate.content)
-    ? firstCandidate.content
-    : null;
-  const parts = content && Array.isArray(content.parts) ? content.parts : [];
-  const text = parts
-    .filter((part) => isPlainObject(part) && part.thought !== true && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("")
-    .trim();
+    if (!text) {
+      throw new GeminiApiError({
+        status: 503,
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "Analysis service returned an empty result.",
+        retryable: true,
+        transient: true,
+        model,
+        stage: request.stage,
+        reason:
+          `empty_candidate_text (candidates=${candidates.length}, finishReason=${finishReason}, blockReason=${blockReason}, usage=${usageSummary})`,
+        upstreamStatus: response.status,
+      });
+    }
 
-  if (!text) {
-    throw new GeminiApiError({
-      status: 503,
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "Analysis service returned an empty result.",
-      retryable: true,
-      transient: true,
-      model,
-      stage: request.stage,
-      reason:
-        `empty_candidate_text (candidates=${candidates.length}, finishReason=${finishReason}, blockReason=${blockReason}, usage=${usageSummary})`,
-      upstreamStatus: response.status,
-    });
-  }
-
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError({
-      status: 503,
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "Analysis service returned invalid structured data.",
-      retryable: true,
-      transient: true,
-      model,
-      stage: request.stage,
-      reason:
-        `invalid_structured_json (${sanitizeBoundedText(errMsg, 200)}; finishReason=${finishReason}, textLen=${text.length}, usage=${usageSummary})`,
-      upstreamStatus: response.status,
-    });
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError({
+        status: 503,
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "Analysis service returned invalid structured data.",
+        retryable: true,
+        transient: true,
+        model,
+        stage: request.stage,
+        reason:
+          `invalid_structured_json (${sanitizeBoundedText(errMsg, 200)}; finishReason=${finishReason}, textLen=${text.length}, usage=${usageSummary})`,
+        upstreamStatus: response.status,
+      });
+    }
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export function createGeminiClient(options: GeminiClientOptions): GeminiClient {
   const defaultPrimaryModel = options.primaryModel?.trim() || PRIMARY_GEMINI_MODEL;
-  const defaultFallbackModel = options.fallbackModel !== undefined
-    ? options.fallbackModel.trim()
-    : FALLBACK_GEMINI_MODEL;
+  const defaultFallbackModels = resolveFallbackModels(
+    options.fallbackModels,
+    options.fallbackModel,
+    DEFAULT_GEMINI_FALLBACK_MODELS,
+  );
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+  const defaultMaxRetries = Math.max(0, options.maxRetries ?? DEFAULT_GEMINI_MAX_RETRIES);
+  const retryBaseDelaysMs = options.retryBaseDelaysMs?.length
+    ? options.retryBaseDelaysMs
+    : DEFAULT_GEMINI_RETRY_DELAYS_MS;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const random = options.random ?? Math.random;
   const logger: GeminiLogger = options.logger ?? {
     warn: (message: string) => console.warn(message),
     error: (message: string) => console.error(message),
@@ -437,84 +549,114 @@ export function createGeminiClient(options: GeminiClientOptions): GeminiClient {
     request: GenerateJsonRequest,
   ): Promise<GenerateJsonResult<T>> {
     const primaryModel = request.primaryModel?.trim() || defaultPrimaryModel;
-    const fallbackModel = request.fallbackModel !== undefined
-      ? request.fallbackModel.trim()
-      : defaultFallbackModel;
+    const fallbackModels = resolveFallbackModels(
+      request.fallbackModels,
+      request.fallbackModel,
+      defaultFallbackModels,
+    );
+    const modelChain = buildModelChain(primaryModel, fallbackModels);
     const timeoutMs = request.timeoutMs ?? defaultTimeoutMs;
+    const maxRetries = Math.max(0, request.maxRetries ?? defaultMaxRetries);
 
-    try {
-      const data = await invokeModelJson(
-        options.apiKey,
-        primaryModel,
-        request,
-        timeoutMs,
-        fetchImpl,
-      );
-      return {
-        data: data as T,
-        model: primaryModel,
-        usedFallback: false,
-      };
-    } catch (primaryErr) {
-      if (!(primaryErr instanceof GeminiApiError)) {
-        throw primaryErr;
-      }
+    let primaryError: GeminiApiError | undefined;
+    const attemptedErrors: Array<{ model: string; err: GeminiApiError }> = [];
 
-      const shouldFallback =
-        primaryErr.transient &&
-        fallbackModel.length > 0 &&
-        fallbackModel !== primaryModel;
+    for (let modelIndex = 0; modelIndex < modelChain.length; modelIndex++) {
+      const currentModel = modelChain[modelIndex];
+      const nextModel = modelChain[modelIndex + 1];
 
-      if (!shouldFallback) {
-        logger.error(
-          `[gupit-analyze] ${primaryErr.status} stage=${request.stage} model=${primaryModel} status=${
-            primaryErr.upstreamStatus ?? "error"
-          } error=${primaryErr.reason}`,
-        );
-        throw primaryErr;
-      }
-
-      logger.warn(
-        `[gupit-analyze] Gemini fallback triggered stage=${request.stage} primaryModel=${primaryModel} fallbackModel=${fallbackModel} reason=${primaryErr.reason}`,
-      );
-
-      try {
-        const fallbackData = await invokeModelJson(
-          options.apiKey,
-          fallbackModel,
-          request,
-          timeoutMs,
-          fetchImpl,
-        );
-        return {
-          data: fallbackData as T,
-          model: fallbackModel,
-          usedFallback: true,
-        };
-      } catch (fallbackErr) {
-        if (fallbackErr instanceof GeminiApiError) {
-          logger.error(
-            `[gupit-analyze] ${fallbackErr.status} stage=${request.stage} primaryModel=${primaryModel} primaryReason=${primaryErr.reason} fallbackModel=${fallbackModel} fallbackStatus=${
-              fallbackErr.upstreamStatus ?? "error"
-            } fallbackReason=${fallbackErr.reason}`,
+      for (let retryIndex = 0; retryIndex <= maxRetries; retryIndex++) {
+        try {
+          const data = await invokeModelJson(
+            options.apiKey,
+            currentModel,
+            request,
+            timeoutMs,
+            fetchImpl,
           );
-          throw new GeminiApiError({
-            status: fallbackErr.status,
-            code: fallbackErr.code,
-            message: fallbackErr.message,
-            retryable: fallbackErr.retryable,
-            transient: fallbackErr.transient,
-            model: fallbackErr.model,
-            stage: fallbackErr.stage,
-            reason: fallbackErr.reason,
-            upstreamStatus: fallbackErr.upstreamStatus,
-            upstreamMessage: fallbackErr.upstreamMessage,
-            primaryError: primaryErr,
-          });
+          return {
+            data: data as T,
+            model: currentModel,
+            usedFallback: modelIndex > 0,
+          };
+        } catch (err) {
+          if (!(err instanceof GeminiApiError)) {
+            throw err;
+          }
+
+          if (retryIndex < maxRetries && shouldRetrySameModel(err)) {
+            const delayMs = computeBackoffDelayMs(retryIndex, retryBaseDelaysMs, random);
+            logger.warn(
+              `[gupit-analyze] Gemini transient retry stage=${request.stage} model=${currentModel} attempt=${
+                retryIndex + 1
+              }/${maxRetries + 1} delayMs=${delayMs} httpStatus=${
+                err.upstreamStatus ?? "none"
+              } error=${err.upstreamMessage || err.reason}`,
+            );
+            await sleep(delayMs);
+            continue;
+          }
+
+          if (!primaryError) {
+            primaryError = err;
+          }
+          attemptedErrors.push({ model: currentModel, err });
+
+          const shouldFallback = err.transient && nextModel !== undefined;
+          if (!shouldFallback) {
+            if (attemptedErrors.length === 1) {
+              logger.error(
+                `[gupit-analyze] ${err.status} stage=${request.stage} model=${currentModel} httpStatus=${
+                  err.upstreamStatus ?? "error"
+                } error=${err.upstreamMessage || err.reason} reason=${err.reason}`,
+              );
+              throw err;
+            }
+
+            const chainSummary = attemptedErrors
+              .map(
+                ({ model, err: modelErr }) =>
+                  `${model}[httpStatus=${modelErr.upstreamStatus ?? "error"}:${modelErr.reason}]`,
+              )
+              .join(" -> ");
+            logger.error(
+              `[gupit-analyze] ${err.status} stage=${request.stage} primaryModel=${modelChain[0]} finalModel=${currentModel} chain=${chainSummary}`,
+            );
+            throw new GeminiApiError({
+              status: err.status,
+              code: err.code,
+              message: err.message,
+              retryable: err.retryable,
+              transient: err.transient,
+              model: err.model,
+              stage: err.stage,
+              reason: err.reason,
+              upstreamStatus: err.upstreamStatus,
+              upstreamMessage: err.upstreamMessage,
+              primaryError,
+            });
+          }
+
+          logger.warn(
+            `[gupit-analyze] Gemini fallback triggered stage=${request.stage} fromModel=${currentModel} toModel=${nextModel} httpStatus=${
+              err.upstreamStatus ?? "none"
+            } error=${err.upstreamMessage || err.reason} reason=${err.reason}`,
+          );
+          break;
         }
-        throw fallbackErr;
       }
     }
+
+    throw new GeminiApiError({
+      status: 503,
+      code: "UPSTREAM_UNAVAILABLE",
+      message: "No Gemini models configured for analysis.",
+      retryable: true,
+      transient: true,
+      model: primaryModel,
+      stage: request.stage,
+      reason: "empty_model_chain",
+    });
   }
 
   return {

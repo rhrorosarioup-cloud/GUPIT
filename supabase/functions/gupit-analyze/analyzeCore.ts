@@ -1,5 +1,6 @@
 import {
-  FALLBACK_GEMINI_MODEL,
+  GeminiApiError,
+  PRIMARY_GEMINI_MODEL,
   type GeminiClient,
 } from "../_shared/geminiClient.ts";
 
@@ -65,6 +66,8 @@ export interface VisionTraits {
 export interface HairstyleRow {
   id: string;
   name: string;
+  local_alias?: string | null;
+  barber_script_tl?: string | null;
   face_shapes: FaceShape[];
   hair_types: HairType[];
   length: HairLength;
@@ -91,6 +94,8 @@ interface RankedItem {
 export interface HydratedRecommendation {
   id: string;
   name: string;
+  local_alias: string;
+  barber_script_tl: string;
   length: HairLength;
   maintenance: MaintenanceLevel;
   description: string;
@@ -115,7 +120,7 @@ export interface AnalyzeExecutionDeps {
   ) => Promise<HairstyleRow[]>;
   visionModelOverride?: string;
   rankModelOverride?: string;
-  logger?: { error: (message: string) => void };
+  logger?: { warn?: (message: string) => void; error: (message: string) => void };
 }
 
 export class HttpError extends Error {
@@ -459,7 +464,7 @@ export function buildVisionExtractPayload(
           "confidence",
         ],
       },
-      thinkingConfig: { thinkingLevel: "minimal" },
+      thinkingConfig: { thinkingLevel: "MINIMAL" },
       maxOutputTokens: 1024,
     },
   };
@@ -525,6 +530,10 @@ function normalizeImageUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeOptionalText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
 export function buildCandidateTiers(
@@ -609,29 +618,144 @@ export async function collectCatalogCandidates(
   return Array.from(collected.values());
 }
 
-function buildFallbackRecommendation(
+interface ScoredCandidate {
+  row: HairstyleRow;
+  rawScore: number;
+  matchesFaceShape: boolean;
+  matchesHairType: boolean;
+  matchesLength: boolean;
+  matchesMaintenance: boolean;
+  originalIndex: number;
+}
+
+function scoreCandidateDeterministically(
   row: HairstyleRow,
+  traits: VisionTraits,
+  effectiveHairType: HairType,
+  preferences: PreferencesInput,
+  originalIndex: number,
+): ScoredCandidate {
+  const matchesFaceShape =
+    Array.isArray(row.face_shapes) && row.face_shapes.includes(traits.faceShape);
+  const matchesHairType =
+    Array.isArray(row.hair_types) && row.hair_types.includes(effectiveHairType);
+  const matchesLength =
+    preferences.preferredLength !== undefined && row.length === preferences.preferredLength;
+  const matchesMaintenance =
+    preferences.maintenance !== undefined && row.maintenance === preferences.maintenance;
+
+  let rawScore = 60;
+  if (matchesFaceShape) rawScore += 16;
+  if (matchesHairType) rawScore += 12;
+
+  if (preferences.preferredLength !== undefined) {
+    if (matchesLength) rawScore += 6;
+  } else {
+    rawScore += 3;
+  }
+
+  if (preferences.maintenance !== undefined) {
+    if (matchesMaintenance) rawScore += 4;
+  } else {
+    rawScore += 2;
+  }
+
+  return {
+    row,
+    rawScore,
+    matchesFaceShape,
+    matchesHairType,
+    matchesLength,
+    matchesMaintenance,
+    originalIndex,
+  };
+}
+
+function buildDeterministicWhyItFits(
+  scored: ScoredCandidate,
+  traits: VisionTraits,
+  effectiveHairType: HairType,
+): string {
+  const { row, matchesFaceShape, matchesHairType, matchesLength, matchesMaintenance } = scored;
+
+  let lead: string;
+  if (matchesFaceShape && matchesHairType) {
+    lead = `Suits your ${traits.faceShape} face shape and works naturally with ${effectiveHairType} hair.`;
+  } else if (matchesFaceShape) {
+    lead = `Balances your ${traits.faceShape} face shape and adapts cleanly to ${effectiveHairType} hair.`;
+  } else if (matchesHairType) {
+    lead = `Works naturally with ${effectiveHairType} hair and frames a ${traits.faceShape} face cleanly.`;
+  } else {
+    lead = `Versatile ${row.length}-length cut tailored for a ${traits.faceShape} face and ${effectiveHairType} hair.`;
+  }
+
+  let tail: string;
+  if (matchesLength && matchesMaintenance) {
+    tail = `Matches your ${row.length} length and ${row.maintenance}-maintenance preferences.`;
+  } else if (matchesLength) {
+    tail = `Matches your preferred ${row.length} length with ${row.maintenance} daily upkeep.`;
+  } else if (matchesMaintenance) {
+    tail = `Matches your ${row.maintenance}-maintenance preference in a ${row.length} silhouette.`;
+  } else {
+    tail = `Offers a ${row.length} silhouette with ${row.maintenance} daily upkeep.`;
+  }
+
+  return sanitizeBoundedText(`${lead} ${tail}`, MAX_WHY_IT_FITS_CHARS);
+}
+
+function buildDeterministicRecommendation(
+  scored: ScoredCandidate,
   rankIndex: number,
   traits: VisionTraits,
+  effectiveHairType: HairType,
 ): HydratedRecommendation {
+  const { row, rawScore } = scored;
+  const matchScore = Math.min(98, Math.max(60, rawScore - rankIndex * 2));
+
   return {
     id: row.id,
     name: row.name,
+    local_alias: normalizeOptionalText(row.local_alias),
+    barber_script_tl: normalizeOptionalText(row.barber_script_tl),
     length: row.length,
     maintenance: row.maintenance,
     description: row.description,
     stylingTips: row.styling_tips,
     image_url: normalizeImageUrl(row.image_url),
-    matchScore: Math.max(70, 86 - rankIndex * 4),
-    whyItFits: sanitizeBoundedText(
-      `Complements a ${traits.faceShape} face shape and works naturally with ${traits.hairType} hair.`,
-      MAX_WHY_IT_FITS_CHARS,
-    ),
+    matchScore,
+    whyItFits: buildDeterministicWhyItFits(scored, traits, effectiveHairType),
     barberNotes: sanitizeBoundedText(
       `Ask for a ${row.name} (${row.length} length, ${row.maintenance} maintenance): ${row.description}`,
       MAX_BARBER_NOTES_CHARS,
     ),
   };
+}
+
+export function rankCandidatesDeterministically(
+  traits: VisionTraits,
+  effectiveHairType: HairType,
+  preferences: PreferencesInput,
+  candidates: HairstyleRow[],
+): HydratedRecommendation[] {
+  const seenIds = new Set<string>();
+  const uniqueCandidates: HairstyleRow[] = [];
+  for (const row of candidates) {
+    if (seenIds.has(row.id)) continue;
+    seenIds.add(row.id);
+    uniqueCandidates.push(row);
+  }
+
+  const scored = uniqueCandidates
+    .map((row, index) =>
+      scoreCandidateDeterministically(row, traits, effectiveHairType, preferences, index)
+    )
+    .sort((a, b) => (b.rawScore - a.rawScore) || (a.originalIndex - b.originalIndex));
+
+  return scored
+    .slice(0, MAX_RECOMMENDATIONS)
+    .map((entry, rankIndex) =>
+      buildDeterministicRecommendation(entry, rankIndex, traits, effectiveHairType)
+    );
 }
 
 export async function rankAndHydrateRecommendations(
@@ -640,7 +764,10 @@ export async function rankAndHydrateRecommendations(
   effectiveHairType: HairType,
   preferences: PreferencesInput,
   candidates: HairstyleRow[],
-  options: { primaryModel?: string } = {},
+  options: {
+    primaryModel?: string;
+    logger?: { warn?: (message: string) => void; error?: (message: string) => void };
+  } = {},
 ): Promise<HydratedRecommendation[]> {
   const compactCandidates = candidates.map((c) => ({
     id: c.id,
@@ -670,40 +797,54 @@ export async function rankAndHydrateRecommendations(
     `Candidates: ${JSON.stringify(compactCandidates)}`,
   ].join("\n");
 
-  const rawRanked = await geminiClient.generateJson({
-    stage: "rank_recommendations",
-    primaryModel: options.primaryModel,
-    payload: {
-      systemInstruction: {
-        parts: [{ text: systemRules }],
-      },
-      contents: [{ role: "user", parts: [{ text: userPayload }] }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "OBJECT",
-          properties: {
-            recommendations: {
-              type: "ARRAY",
-              items: {
-                type: "OBJECT",
-                properties: {
-                  hairstyleId: { type: "STRING" },
-                  matchScore: { type: "INTEGER" },
-                  whyItFits: { type: "STRING" },
-                  barberNotes: { type: "STRING" },
+  let rawRanked: unknown;
+  try {
+    rawRanked = await geminiClient.generateJson({
+      stage: "rank_recommendations",
+      primaryModel: options.primaryModel,
+      payload: {
+        systemInstruction: {
+          parts: [{ text: systemRules }],
+        },
+        contents: [{ role: "user", parts: [{ text: userPayload }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              recommendations: {
+                type: "ARRAY",
+                items: {
+                  type: "OBJECT",
+                  properties: {
+                    hairstyleId: { type: "STRING" },
+                    matchScore: { type: "INTEGER" },
+                    whyItFits: { type: "STRING" },
+                    barberNotes: { type: "STRING" },
+                  },
+                  required: ["hairstyleId", "matchScore", "whyItFits", "barberNotes"],
                 },
-                required: ["hairstyleId", "matchScore", "whyItFits", "barberNotes"],
               },
             },
+            required: ["recommendations"],
           },
-          required: ["recommendations"],
+          thinkingConfig: { thinkingLevel: "LOW" },
+          maxOutputTokens: 2048,
         },
-        thinkingConfig: { thinkingLevel: "low" },
-        maxOutputTokens: 2048,
       },
-    },
-  });
+    });
+  } catch (err) {
+    if (err instanceof GeminiApiError && (err.status === 503 || err.status === 429)) {
+      const warn = options.logger?.warn ?? ((msg: string) => console.warn(msg));
+      warn(
+        `[gupit-analyze] Deterministic ranking fallback triggered stage=rank_recommendations status=${err.status} httpStatus=${
+          err.upstreamStatus ?? "none"
+        } model=${err.model} error=${err.upstreamMessage || err.reason}`,
+      );
+      return rankCandidatesDeterministically(traits, effectiveHairType, preferences, candidates);
+    }
+    throw err;
+  }
 
   const candidateById = new Map(candidates.map((c) => [c.id, c]));
   const seenIds = new Set<string>();
@@ -724,7 +865,19 @@ export async function rankAndHydrateRecommendations(
       : 85;
     const matchScore = Math.min(100, Math.max(0, rawScore));
 
-    const fallback = buildFallbackRecommendation(row, hydrated.length, traits);
+    const scoredRow = scoreCandidateDeterministically(
+      row,
+      traits,
+      effectiveHairType,
+      preferences,
+      hydrated.length,
+    );
+    const fallback = buildDeterministicRecommendation(
+      scoredRow,
+      hydrated.length,
+      traits,
+      effectiveHairType,
+    );
     const cleanedWhy = typeof item.whyItFits === "string"
       ? sanitizeBoundedText(item.whyItFits, MAX_WHY_IT_FITS_CHARS)
       : "";
@@ -735,6 +888,8 @@ export async function rankAndHydrateRecommendations(
     hydrated.push({
       id: row.id,
       name: row.name,
+      local_alias: normalizeOptionalText(row.local_alias),
+      barber_script_tl: normalizeOptionalText(row.barber_script_tl),
       length: row.length,
       maintenance: row.maintenance,
       description: row.description,
@@ -748,11 +903,20 @@ export async function rankAndHydrateRecommendations(
     if (hydrated.length >= MAX_RECOMMENDATIONS) break;
   }
 
-  for (const row of candidates) {
-    if (hydrated.length >= Math.min(MAX_RECOMMENDATIONS, candidates.length)) break;
-    if (seenIds.has(row.id)) continue;
-    seenIds.add(row.id);
-    hydrated.push(buildFallbackRecommendation(row, hydrated.length, traits));
+  if (hydrated.length < Math.min(MAX_RECOMMENDATIONS, candidates.length)) {
+    const remaining = candidates.filter((row) => !seenIds.has(row.id));
+    const deterministicPad = rankCandidatesDeterministically(
+      traits,
+      effectiveHairType,
+      preferences,
+      remaining,
+    );
+    for (const rec of deterministicPad) {
+      if (hydrated.length >= Math.min(MAX_RECOMMENDATIONS, candidates.length)) break;
+      if (seenIds.has(rec.id)) continue;
+      seenIds.add(rec.id);
+      hydrated.push(rec);
+    }
   }
 
   return hydrated;
@@ -773,7 +937,7 @@ export async function executeAnalyzePipeline(
       foreheadHeight: parsedRequest.profileOverride.foreheadHeight,
       confidence: 1,
     };
-    rankPrimaryModel = deps.rankModelOverride || FALLBACK_GEMINI_MODEL;
+    rankPrimaryModel = deps.rankModelOverride || PRIMARY_GEMINI_MODEL;
   } else {
     traits = await extractVisionTraits(
       deps.geminiClient,
@@ -800,7 +964,10 @@ export async function executeAnalyzePipeline(
     effectiveHairType,
     parsedRequest.preferences,
     candidates,
-    { primaryModel: rankPrimaryModel },
+    {
+      primaryModel: rankPrimaryModel,
+      logger: deps.logger,
+    },
   );
 
   return {

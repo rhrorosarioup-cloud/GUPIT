@@ -60,7 +60,7 @@ fun SavedScreen(
     deletingIds: Set<String> = emptySet(),
     onRefresh: () -> Unit = {},
     onDelete: (String) -> Unit = {},
-    onCopyBarberNotes: (String, String) -> Unit = { _, _ -> },
+    onCopyBarberNotes: (String, String, String) -> Unit = { _, _, _ -> },
     onStartScan: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -401,10 +401,13 @@ private fun SavedHairstyleCard(
     saved: SavedHairstyle,
     isDeleting: Boolean,
     onDelete: () -> Unit,
-    onCopyBarberNotes: (String, String) -> Unit
+    onCopyBarberNotes: (String, String, String) -> Unit
 ) {
     val details = saved.hairstyle
     val title = details?.name?.takeIf { it.isNotBlank() } ?: formatFallbackId(saved.hairstyleId)
+    val localAlias = details?.localAlias.orEmpty()
+    val taglishScript = details?.barberScriptTl.orEmpty()
+    val englishBarberNotes = saved.barberNotes.ifBlank { details?.description.orEmpty() }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -422,11 +425,21 @@ private fun SavedHairstyleCard(
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = GupitWhite
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = GupitWhite
+                    )
+
+                    if (localAlias.isNotBlank()) {
+                        Text(
+                            text = "Also known as: $localAlias",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = GupitMutedText
+                        )
+                    }
+                }
 
                 if (details != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -459,10 +472,12 @@ private fun SavedHairstyleCard(
                 }
             }
 
-            if (saved.barberNotes.isNotBlank()) {
+            if (englishBarberNotes.isNotBlank() || taglishScript.isNotBlank()) {
                 BarberNotesSection(
                     styleName = title,
-                    barberNotes = saved.barberNotes,
+                    localAlias = localAlias,
+                    barberNotes = englishBarberNotes,
+                    taglishScript = taglishScript,
                     onCopyNotes = onCopyBarberNotes
                 )
             }
@@ -565,6 +580,8 @@ private fun SavedScreenPopulatedPreview() {
                     hairstyle = HairstyleDetails(
                         id = "textured-crop",
                         name = "Textured French Crop",
+                        localAlias = "French Crop / Textured Bangs",
+                        barberScriptTl = "Boss, textured French crop: mid taper sa gilid, tapos 1.5 to 2 inches point-cut sa taas.",
                         length = "short",
                         maintenance = "low",
                         description = "Point-cut 1.5 to 2 inch top with natural forward texture.",

@@ -83,6 +83,8 @@ Base URL: `https://<project-ref>.supabase.co`
     {
       "id": "textured-crop",
       "name": "Textured French Crop",
+      "local_alias": "French Crop / Textured Bangs",
+      "barber_script_tl": "Boss, textured French crop: mid taper o mid fade (#1.5 pababa sa #0.5) sa gilid...",
       "length": "short",
       "maintenance": "low",
       "description": "Point-cut 1.5 to 2 inch top with natural forward texture...",
@@ -101,7 +103,7 @@ Base URL: `https://<project-ref>.supabase.co`
 - `analysis.hairDensity`: `"thin" | "medium" | "thick"`
 - `analysis.foreheadHeight`: `"low" | "average" | "high"`
 - `analysis.confidence`: number in `[0.0, 1.0]`
-- `recommendations`: up to 3 items, hydrated from `public.hairstyles` (including nullable `image_url: string | null`) with integer `matchScore` in `[0, 100]` for both full photo scans and `profileOverride` re-ranks.
+- `recommendations`: up to 3 items, hydrated from `public.hairstyles` (including `local_alias: string`, `barber_script_tl: string`, and nullable `image_url: string | null`) with integer `matchScore` in `[0, 100]` for both full photo scans and `profileOverride` re-ranks.
 
 ### Error Responses
 All errors follow:
@@ -134,7 +136,7 @@ All errors follow:
 Public read-only catalog (`SELECT` only for `anon` and `authenticated`; `INSERT`/`UPDATE`/`DELETE` revoked).
 
 - **List / filter catalog**:
-  `GET /rest/v1/hairstyles?select=id,name,face_shapes,hair_types,length,maintenance,description,styling_tips,image_url&order=name.asc`
+  `GET /rest/v1/hairstyles?select=id,name,local_alias,barber_script_tl,face_shapes,hair_types,length,maintenance,description,styling_tips,image_url&order=name.asc`
 - **Array containment filters (GIN-indexed)**:
   `GET /rest/v1/hairstyles?face_shapes=cs.{oval}&hair_types=cs.{wavy}`
 
@@ -145,7 +147,7 @@ Public read-only catalog (`SELECT` only for `anon` and `authenticated`; `INSERT`
 Strict per-user RLS (`(select auth.uid()) = user_id`). `anon` has no access; `authenticated` has `SELECT`, `INSERT`, and `DELETE` only (`UPDATE` is revoked).
 
 - **List user's saved looks (newest first)**:
-  `GET /rest/v1/saved_hairstyles?select=id,user_id,hairstyle_id,barber_notes,created_at,hairstyles(id,name,length,maintenance,description,styling_tips,image_url)&order=created_at.desc`
+  `GET /rest/v1/saved_hairstyles?select=id,user_id,hairstyle_id,barber_notes,created_at,hairstyles(id,name,local_alias,barber_script_tl,length,maintenance,description,styling_tips,image_url)&order=created_at.desc`
 - **Save a hairstyle**:
   `POST /rest/v1/saved_hairstyles` with header `Prefer: return=representation` (`barber_notes` must be `<= 2000` characters)
   ```json

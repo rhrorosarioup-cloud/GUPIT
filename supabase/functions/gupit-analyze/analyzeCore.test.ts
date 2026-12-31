@@ -3,7 +3,9 @@ import { describe, it } from "node:test";
 import {
   createGeminiClient,
   FALLBACK_GEMINI_MODEL,
+  GeminiApiError,
   PRIMARY_GEMINI_MODEL,
+  TERTIARY_GEMINI_MODEL,
   type GeminiLogger,
 } from "../_shared/geminiClient.ts";
 import {
@@ -13,7 +15,10 @@ import {
   executeAnalyzePipeline,
   extractVisionTraits,
   HttpError,
+  MAX_BARBER_NOTES_CHARS,
+  MAX_WHY_IT_FITS_CHARS,
   parseAnalyzeRequest,
+  rankCandidatesDeterministically,
   VISION_SYSTEM_RULES,
   type CandidateTierFilter,
   type HairstyleRow,
@@ -27,6 +32,8 @@ const SAMPLE_CANDIDATES: HairstyleRow[] = [
   {
     id: "textured-crop",
     name: "Textured French Crop",
+    local_alias: "French Crop / Textured Bangs",
+    barber_script_tl: "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
     face_shapes: ["oval", "square"],
     hair_types: ["straight", "wavy"],
     length: "short",
@@ -38,6 +45,8 @@ const SAMPLE_CANDIDATES: HairstyleRow[] = [
   {
     id: "ivy-league",
     name: "Classic Ivy League",
+    local_alias: null,
+    barber_script_tl: null,
     face_shapes: ["oval", "square"],
     hair_types: ["straight"],
     length: "short",
@@ -49,6 +58,8 @@ const SAMPLE_CANDIDATES: HairstyleRow[] = [
   {
     id: "side-part-taper",
     name: "Low Taper Side Part",
+    local_alias: "  Hati sa Gilid  ",
+    barber_script_tl: "   ",
     face_shapes: ["oval", "square", "round"],
     hair_types: ["straight", "wavy"],
     length: "medium",
@@ -78,6 +89,22 @@ function makeGeminiSuccessResponse(jsonData: unknown): Response {
   );
 }
 
+function makeGeminiErrorResponse(status: number, apiStatus: string, message: string): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        code: status,
+        status: apiStatus,
+        message,
+      },
+    }),
+    {
+      status,
+      headers: { "Content-Type": "application/json" },
+    },
+  );
+}
+
 function extractModelFromUrl(url: string | URL | Request): string {
   const raw = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
   const match = /\/models\/([^:]+):generateContent$/.exec(raw);
@@ -89,12 +116,15 @@ const SILENT_LOGGER: GeminiLogger = {
   error: () => {},
 };
 
+const NOOP_SLEEP = async () => {};
+
 describe("extractVisionTraits consistency upgrades", () => {
-  it("sets MEDIA_RESOLUTION_HIGH, omits deprecated sampling params, and enforces visual rubric", async () => {
+  it("sets MEDIA_RESOLUTION_HIGH, MINIMAL thinking, omits deprecated sampling params, and enforces visual rubric", async () => {
     const payload = buildVisionExtractPayload(VALID_JPEG_BASE64, "image/jpeg");
     const generationConfig = payload.generationConfig as Record<string, unknown>;
 
     assert.equal(generationConfig.mediaResolution, "MEDIA_RESOLUTION_HIGH");
+    assert.deepEqual(generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
     assert.equal("temperature" in generationConfig, false);
     assert.equal("topP" in generationConfig, false);
     assert.equal("topK" in generationConfig, false);
@@ -109,6 +139,7 @@ describe("extractVisionTraits consistency upgrades", () => {
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
       fetchImpl: async (_input, init) => {
         capturedBodies.push(JSON.parse(String(init?.body ?? "{}")));
         return makeGeminiSuccessResponse({
@@ -126,6 +157,7 @@ describe("extractVisionTraits consistency upgrades", () => {
     assert.equal(capturedBodies.length, 1);
     const sentGenConfig = capturedBodies[0].generationConfig as Record<string, unknown>;
     assert.equal(sentGenConfig.mediaResolution, "MEDIA_RESOLUTION_HIGH");
+    assert.deepEqual(sentGenConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
     assert.equal("temperature" in sentGenConfig, false);
     assert.equal("topP" in sentGenConfig, false);
     assert.equal("topK" in sentGenConfig, false);
@@ -229,6 +261,7 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
       fetchImpl: async (input, init) => {
         geminiCalls.push({
           model: extractModelFromUrl(input),
@@ -280,8 +313,12 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
 
     // Stage 1 vision extraction MUST be completely skipped: only 1 Gemini call (ranking)
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].model, FALLBACK_GEMINI_MODEL);
-    assert.equal(FALLBACK_GEMINI_MODEL, "gemini-3.5-flash-lite");
+    assert.equal(geminiCalls[0].model, PRIMARY_GEMINI_MODEL);
+    assert.equal(PRIMARY_GEMINI_MODEL, "gemini-3.5-flash-lite");
+    assert.deepEqual(
+      (geminiCalls[0].body.generationConfig as Record<string, unknown>).thinkingConfig,
+      { thinkingLevel: "LOW" },
+    );
 
     // Verify Postgres catalog query received the overridden profile traits
     assert.deepEqual(catalogQueries, [
@@ -303,9 +340,18 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
     );
     assert.equal(result.recommendations[0].matchScore, 95);
     assert.equal(result.recommendations[0].name, "Textured French Crop");
+    assert.equal(result.recommendations[0].local_alias, "French Crop / Textured Bangs");
+    assert.equal(
+      result.recommendations[0].barber_script_tl,
+      "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+    );
     assert.equal(result.recommendations[0].stylingTips, SAMPLE_CANDIDATES[0].styling_tips);
     assert.equal(result.recommendations[0].image_url, SAMPLE_CANDIDATES[0].image_url);
+    assert.equal(result.recommendations[1].local_alias, "");
+    assert.equal(result.recommendations[1].barber_script_tl, "");
     assert.equal(result.recommendations[1].image_url, null);
+    assert.equal(result.recommendations[2].local_alias, "Hati sa Gilid");
+    assert.equal(result.recommendations[2].barber_script_tl, "");
     assert.equal(result.recommendations[2].image_url, null);
     assert.match(result.recommendations[0].barberNotes, /Mid skin taper/);
   });
@@ -316,6 +362,7 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
       fetchImpl: async (input) => {
         calledModels.push(extractModelFromUrl(input));
         return makeGeminiSuccessResponse({
@@ -349,12 +396,13 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
     assert.deepEqual(calledModels, ["gemini-2.5-flash-lite"]);
   });
 
-  it("runs both Stage 1 (vision with MEDIA_RESOLUTION_HIGH) and Stage 2 when imageBase64 is provided without profileOverride", async () => {
+  it("runs both Stage 1 (vision with MEDIA_RESOLUTION_HIGH) and Stage 2 on primary model gemini-3.5-flash-lite", async () => {
     const calls: Array<{ model: string; body: Record<string, unknown> }> = [];
 
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
       fetchImpl: async (input, init) => {
         const callIndex = calls.length;
         calls.push({
@@ -405,9 +453,311 @@ describe("executeAnalyzePipeline fast profileOverride re-rank mode", () => {
     assert.equal(result.analysis.faceShape, "oval");
     assert.equal(result.analysis.confidence, 0.91);
     assert.equal(result.recommendations[0].id, "textured-crop");
+    assert.equal(result.recommendations[0].local_alias, "French Crop / Textured Bangs");
+    assert.equal(
+      result.recommendations[0].barber_script_tl,
+      "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+    );
     assert.equal(result.recommendations[0].image_url, SAMPLE_CANDIDATES[0].image_url);
+    assert.equal(result.recommendations[1].local_alias, "");
+    assert.equal(result.recommendations[1].barber_script_tl, "");
     assert.equal(result.recommendations[1].image_url, null);
+    assert.equal(result.recommendations[2].local_alias, "Hati sa Gilid");
+    assert.equal(result.recommendations[2].barber_script_tl, "");
     assert.equal(result.recommendations[2].image_url, null);
+  });
+});
+
+describe("zero-503 deterministic fallback for rank_recommendations", () => {
+  const RANKING_POOL: HairstyleRow[] = [
+    {
+      id: "long-curly-mismatch",
+      name: "Long Curly Shag",
+      local_alias: "Mahabang Kulot",
+      barber_script_tl: "Boss, layered long curly shag.",
+      face_shapes: ["round"],
+      hair_types: ["curly"],
+      length: "long",
+      maintenance: "high",
+      description: "Layered long curls with volume.",
+      styling_tips: "Use curl cream and diffuse.",
+      image_url: "https://example.supabase.co/blueprints/long-curly-shag.png",
+    },
+    {
+      id: "face-only-match",
+      name: "Medium Quiff",
+      local_alias: "Quiff",
+      barber_script_tl: "Boss, medium quiff na may taper.",
+      face_shapes: ["square"],
+      hair_types: ["curly"],
+      length: "medium",
+      maintenance: "high",
+      description: "Textured medium top lifted at the front.",
+      styling_tips: "Blow-dry upward with volumizing mousse.",
+      image_url: "https://example.supabase.co/blueprints/medium-quiff.png",
+    },
+    {
+      id: "face-hair-length-match",
+      name: "Classic Crew Cut",
+      local_alias: "Semi-Kalbo / Crew",
+      barber_script_tl: "Boss, crew cut, #1 sa gilid, maikli sa taas.",
+      face_shapes: ["square", "oval"],
+      hair_types: ["wavy", "straight"],
+      length: "short",
+      maintenance: "medium",
+      description: "Tight tapered sides with a slightly longer top.",
+      styling_tips: "Towel dry and finger comb forward.",
+      image_url: "https://example.supabase.co/blueprints/crew-cut.png",
+    },
+    {
+      id: "exact-all-four-match",
+      name: "Textured French Crop",
+      local_alias: "French Crop / Textured Bangs",
+      barber_script_tl: "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+      face_shapes: ["square", "oval"],
+      hair_types: ["wavy", "straight"],
+      length: "short",
+      maintenance: "low",
+      description: "Point-cut top with forward textured fringe and clean tapered sides.",
+      styling_tips: "Work a pea-sized amount of matte clay into towel-dried hair.",
+      image_url: "https://example.supabase.co/blueprints/textured-crop.png",
+    },
+  ];
+
+  it("deterministically scores and ranks top 3 candidates weighting face_shapes, hair_types, length, and maintenance", () => {
+    const ranked = rankCandidatesDeterministically(
+      {
+        faceShape: "square",
+        hairType: "wavy",
+        hairDensity: "thick",
+        foreheadHeight: "average",
+        confidence: 0.9,
+      },
+      "wavy",
+      { preferredLength: "short", maintenance: "low" },
+      RANKING_POOL,
+    );
+
+    assert.equal(ranked.length, 3);
+    assert.deepEqual(
+      ranked.map((r) => r.id),
+      ["exact-all-four-match", "face-hair-length-match", "face-only-match"],
+    );
+    assert.ok(ranked[0].matchScore > ranked[1].matchScore);
+    assert.ok(ranked[1].matchScore > ranked[2].matchScore);
+
+    // Verify intact catalog hydration and concise templated copy
+    assert.equal(ranked[0].local_alias, "French Crop / Textured Bangs");
+    assert.equal(
+      ranked[0].barber_script_tl,
+      "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+    );
+    assert.equal(
+      ranked[0].image_url,
+      "https://example.supabase.co/blueprints/textured-crop.png",
+    );
+    assert.match(ranked[0].whyItFits, /square/i);
+    assert.match(ranked[0].whyItFits, /wavy/i);
+    assert.match(ranked[0].whyItFits, /short/i);
+    assert.match(ranked[0].whyItFits, /low/i);
+    assert.ok(ranked[0].whyItFits.length <= MAX_WHY_IT_FITS_CHARS);
+    assert.ok(ranked[0].barberNotes.length <= MAX_BARBER_NOTES_CHARS);
+  });
+
+  it("returns 200 payload with deterministic ranking when all 3 Gemini models return 503 during rank_recommendations", async () => {
+    const visionModelsCalled: string[] = [];
+    const rankModelsCalled: string[] = [];
+    const delays: number[] = [];
+    const warnings: string[] = [];
+
+    const client = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: {
+        warn: (msg) => warnings.push(msg),
+        error: () => {},
+      },
+      random: () => 0.5,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+      fetchImpl: async (input, init) => {
+        const model = extractModelFromUrl(input);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const genConfig = body.generationConfig as Record<string, unknown>;
+        const isVisionStage = genConfig?.mediaResolution === "MEDIA_RESOLUTION_HIGH";
+
+        if (isVisionStage) {
+          visionModelsCalled.push(model);
+          // Vision recovers via fallback to gemini-3.8-flash after primary 503 retries
+          if (model === PRIMARY_GEMINI_MODEL) {
+            return makeGeminiErrorResponse(503, "UNAVAILABLE", "Vision primary busy.");
+          }
+          return makeGeminiSuccessResponse({
+            faceDetected: true,
+            faceShape: "square",
+            hairType: "wavy",
+            hairDensity: "thick",
+            foreheadHeight: "average",
+            confidence: 0.89,
+          });
+        }
+
+        // All 3 models return 503 during rank_recommendations
+        rankModelsCalled.push(model);
+        return makeGeminiErrorResponse(503, "UNAVAILABLE", `Rank overloaded on ${model}`);
+      },
+    });
+
+    const parsed = parseAnalyzeRequest({
+      imageBase64: VALID_JPEG_BASE64,
+      mimeType: "image/jpeg",
+      preferences: {
+        preferredLength: "short",
+        maintenance: "low",
+      },
+    });
+
+    const result = await executeAnalyzePipeline(parsed, {
+      geminiClient: client,
+      queryCandidates: async () => RANKING_POOL,
+      logger: {
+        warn: (msg) => warnings.push(msg),
+        error: () => {},
+      },
+    });
+
+    // Vision fell back from primary (3x) to gemini-3.8-flash (1x)
+    assert.deepEqual(visionModelsCalled, [
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+    ]);
+
+    // Ranking tried all 3 models with 2 retries each (9 calls total) before falling back deterministically
+    assert.deepEqual(rankModelsCalled, [
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+    ]);
+
+    // Backoff schedule: 2 sleeps on vision primary + 6 sleeps across all 3 rank models
+    assert.deepEqual(delays, [1_000, 2_500, 1_000, 2_500, 1_000, 2_500, 1_000, 2_500]);
+
+    // Returned intact 200 payload instead of throwing 503
+    assert.deepEqual(result.analysis, {
+      faceShape: "square",
+      hairType: "wavy",
+      hairDensity: "thick",
+      foreheadHeight: "average",
+      confidence: 0.89,
+    });
+    assert.equal(result.recommendations.length, 3);
+    assert.deepEqual(
+      result.recommendations.map((r) => r.id),
+      ["exact-all-four-match", "face-hair-length-match", "face-only-match"],
+    );
+    assert.equal(result.recommendations[0].local_alias, "French Crop / Textured Bangs");
+    assert.equal(
+      result.recommendations[0].barber_script_tl,
+      "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+    );
+    assert.equal(
+      result.recommendations[0].image_url,
+      "https://example.supabase.co/blueprints/textured-crop.png",
+    );
+    assert.ok(
+      warnings.some((w) => w.includes("Deterministic ranking fallback triggered")),
+    );
+  });
+
+  it("returns 200 payload with deterministic ranking when all 3 Gemini models return 429 in profileOverride mode", async () => {
+    const calledModels: string[] = [];
+
+    const client = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async (input) => {
+        calledModels.push(extractModelFromUrl(input));
+        return makeGeminiErrorResponse(429, "RESOURCE_EXHAUSTED", "Rate limit exceeded.");
+      },
+    });
+
+    const parsed = parseAnalyzeRequest({
+      profileOverride: {
+        face_shape: "square",
+        hair_type: "wavy",
+        hair_density: "thick",
+        forehead: "average",
+      },
+      preferences: {
+        preferredLength: "short",
+        maintenance: "low",
+      },
+    });
+
+    const result = await executeAnalyzePipeline(parsed, {
+      geminiClient: client,
+      queryCandidates: async () => RANKING_POOL,
+      logger: SILENT_LOGGER,
+    });
+
+    assert.equal(calledModels.length, 9);
+    assert.equal(result.analysis.confidence, 1);
+    assert.deepEqual(
+      result.recommendations.map((r) => r.id),
+      ["exact-all-four-match", "face-hair-length-match", "face-only-match"],
+    );
+    assert.equal(result.recommendations[0].local_alias, "French Crop / Textured Bangs");
+    assert.equal(
+      result.recommendations[0].barber_script_tl,
+      "Boss, textured French crop: mid taper sa gilid, point-cut sa taas.",
+    );
+    assert.equal(
+      result.recommendations[0].image_url,
+      "https://example.supabase.co/blueprints/textured-crop.png",
+    );
+  });
+
+  it("still throws non-transient 401 auth errors during rank_recommendations instead of masking them", async () => {
+    const client = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async () =>
+        makeGeminiErrorResponse(401, "UNAUTHENTICATED", "Invalid credentials."),
+    });
+
+    const parsed = parseAnalyzeRequest({
+      profileOverride: {
+        face_shape: "oval",
+        hair_type: "straight",
+        hair_density: "medium",
+        forehead: "average",
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        executeAnalyzePipeline(parsed, {
+          geminiClient: client,
+          queryCandidates: async () => SAMPLE_CANDIDATES,
+          logger: SILENT_LOGGER,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.equal(err.status, 401);
+        assert.equal(err.code, "UPSTREAM_AUTH_ERROR");
+        return true;
+      },
+    );
   });
 });
 

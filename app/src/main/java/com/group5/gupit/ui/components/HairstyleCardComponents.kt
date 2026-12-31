@@ -23,7 +23,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -298,15 +302,37 @@ private fun HairstyleBlueprintPlaceholder(
 }
 
 /**
- * Monochrome Barber Notes box with a compact one-tap "Copy Notes" button.
+ * Language options for the barber script segmented toggle inside [BarberNotesSection].
+ */
+enum class BarberScriptLanguage(val label: String) {
+    TAGLISH("Taglish"),
+    ENGLISH("English")
+}
+
+/**
+ * Monochrome Barber Notes box with a Taglish / English segmented toggle and a one-tap
+ * "Copy Notes" button that copies the style name, local alias, and currently selected script.
  */
 @Composable
 fun BarberNotesSection(
     styleName: String,
     barberNotes: String,
-    onCopyNotes: (styleName: String, barberNotes: String) -> Unit,
-    modifier: Modifier = Modifier
+    onCopyNotes: (styleName: String, localAlias: String, barberNotes: String) -> Unit,
+    modifier: Modifier = Modifier,
+    localAlias: String = "",
+    taglishScript: String = ""
 ) {
+    var selectedLanguage by rememberSaveable(styleName) {
+        mutableStateOf(BarberScriptLanguage.TAGLISH)
+    }
+
+    val normalizedTaglish = taglishScript.trim()
+    val normalizedEnglish = barberNotes.trim()
+    val displayedNotes = when (selectedLanguage) {
+        BarberScriptLanguage.TAGLISH -> normalizedTaglish.ifBlank { normalizedEnglish }
+        BarberScriptLanguage.ENGLISH -> normalizedEnglish.ifBlank { normalizedTaglish }
+    }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -315,7 +341,7 @@ fun BarberNotesSection(
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -329,7 +355,7 @@ fun BarberNotesSection(
                 )
 
                 Surface(
-                    onClick = { onCopyNotes(styleName, barberNotes) },
+                    onClick = { onCopyNotes(styleName, localAlias, displayedNotes) },
                     shape = RoundedCornerShape(8.dp),
                     color = GupitSurface,
                     border = BorderStroke(1.dp, GupitBorder)
@@ -354,11 +380,63 @@ fun BarberNotesSection(
                 }
             }
 
+            BarberScriptSegmentedToggle(
+                selectedLanguage = selectedLanguage,
+                onSelectLanguage = { selectedLanguage = it }
+            )
+
             Text(
-                text = barberNotes,
+                text = displayedNotes,
                 style = MaterialTheme.typography.bodyMedium,
                 color = GupitWhite
             )
+        }
+    }
+}
+
+@Composable
+private fun BarberScriptSegmentedToggle(
+    selectedLanguage: BarberScriptLanguage,
+    onSelectLanguage: (BarberScriptLanguage) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = GupitBlack,
+        border = BorderStroke(1.dp, GupitBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BarberScriptLanguage.entries.forEach { language ->
+                val isSelected = selectedLanguage == language
+                Surface(
+                    onClick = { onSelectLanguage(language) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(7.dp),
+                    color = if (isSelected) GupitWhite else Color.Transparent
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = language.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isSelected) GupitBlack else GupitMutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

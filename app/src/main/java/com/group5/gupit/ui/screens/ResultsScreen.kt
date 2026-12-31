@@ -80,7 +80,7 @@ fun ResultsScreen(
     onNewScan: () -> Unit = {},
     onProfileTraitSelected: (ProfileTrait, String) -> Unit = { _, _ -> },
     onSaveHairstyle: (HairstyleRecommendation) -> Unit = {},
-    onCopyBarberNotes: (String, String) -> Unit = { _, _ -> },
+    onCopyBarberNotes: (String, String, String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     // Keep the last non-null result rendered during pop transitions after shared state is cleared.
@@ -513,7 +513,7 @@ private fun RecommendationCard(
     isSaving: Boolean,
     saveEnabled: Boolean,
     onSave: () -> Unit,
-    onCopyBarberNotes: (String, String) -> Unit,
+    onCopyBarberNotes: (String, String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -534,11 +534,21 @@ private fun RecommendationCard(
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = recommendation.name,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = GupitWhite
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = recommendation.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = GupitWhite
+                    )
+
+                    if (recommendation.localAlias.isNotBlank()) {
+                        Text(
+                            text = "Also known as: ${recommendation.localAlias}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = GupitMutedText
+                        )
+                    }
+                }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StyleChip(label = "Length: ${formatTraitLabel(recommendation.length)}")
@@ -584,10 +594,13 @@ private fun RecommendationCard(
                 }
             }
 
-            if (recommendation.barberNotes.isNotBlank()) {
+            val englishBarberNotes = recommendation.barberNotes.ifBlank { recommendation.description }
+            if (englishBarberNotes.isNotBlank() || recommendation.barberScriptTl.isNotBlank()) {
                 BarberNotesSection(
                     styleName = recommendation.name,
-                    barberNotes = recommendation.barberNotes,
+                    localAlias = recommendation.localAlias,
+                    barberNotes = englishBarberNotes,
+                    taglishScript = recommendation.barberScriptTl,
                     onCopyNotes = onCopyBarberNotes
                 )
             }
@@ -743,6 +756,8 @@ private fun ResultsScreenPreview() {
                     HairstyleRecommendation(
                         id = "textured-crop",
                         name = "Textured French Crop",
+                        localAlias = "French Crop / Textured Bangs",
+                        barberScriptTl = "Boss, textured French crop: mid taper sa gilid, tapos 1.5 to 2 inches point-cut sa taas.",
                         length = "short",
                         maintenance = "low",
                         description = "Point-cut 1.5 to 2 inch top with natural forward texture and a clean tapered perimeter.",
@@ -754,6 +769,8 @@ private fun ResultsScreenPreview() {
                     HairstyleRecommendation(
                         id = "classic-side-part",
                         name = "Tapered Side Part",
+                        localAlias = "Hati sa Gilid / Executive Cut",
+                        barberScriptTl = "Boss, classic side-part taper: #2 taper lang sa gilid, tapos 2.5 inches sa taas.",
                         length = "medium",
                         maintenance = "medium",
                         description = "Structured crown length paired with clean scissor-over-comb sides.",

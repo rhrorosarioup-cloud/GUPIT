@@ -118,18 +118,17 @@ fun GupitApp(
         }
     }
 
-    fun copyBarberNotes(styleName: String, barberNotes: String) {
+    fun copyBarberNotes(styleName: String, localAlias: String, barberNotes: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         if (clipboard != null) {
-            val formattedText = buildString {
-                val trimmedName = styleName.trim()
-                val trimmedNotes = barberNotes.trim()
-                if (trimmedName.isNotEmpty()) {
-                    append(trimmedName)
-                    if (trimmedNotes.isNotEmpty()) append('\n')
-                }
-                append(trimmedNotes)
-            }
+            val trimmedName = styleName.trim()
+            val trimmedAlias = localAlias.trim()
+            val trimmedNotes = barberNotes.trim()
+            val formattedText = buildList {
+                if (trimmedName.isNotEmpty()) add(trimmedName)
+                if (trimmedAlias.isNotEmpty()) add("Also known as: $trimmedAlias")
+                if (trimmedNotes.isNotEmpty()) add(trimmedNotes)
+            }.joinToString(separator = "\n")
             clipboard.setPrimaryClip(ClipData.newPlainText("Barber Notes", formattedText))
         }
         showTransientMessage("Barber notes copied")
@@ -365,6 +364,8 @@ fun GupitApp(
                         hairstyle = HairstyleDetails(
                             id = recommendation.id,
                             name = recommendation.name,
+                            localAlias = recommendation.localAlias,
+                            barberScriptTl = recommendation.barberScriptTl,
                             length = recommendation.length,
                             maintenance = recommendation.maintenance,
                             description = recommendation.description,
@@ -500,8 +501,8 @@ fun GupitApp(
                     onSaveHairstyle = { recommendation ->
                         saveRecommendedHairstyle(recommendation)
                     },
-                    onCopyBarberNotes = { styleName, barberNotes ->
-                        copyBarberNotes(styleName, barberNotes)
+                    onCopyBarberNotes = { styleName, localAlias, barberNotes ->
+                        copyBarberNotes(styleName, localAlias, barberNotes)
                     }
                 )
             }
@@ -517,8 +518,8 @@ fun GupitApp(
                     onDelete = { savedRowId ->
                         deleteSavedHairstyle(savedRowId)
                     },
-                    onCopyBarberNotes = { styleName, barberNotes ->
-                        copyBarberNotes(styleName, barberNotes)
+                    onCopyBarberNotes = { styleName, localAlias, barberNotes ->
+                        copyBarberNotes(styleName, localAlias, barberNotes)
                     },
                     onStartScan = {
                         navigateToTab(GupitDestination.Scan)

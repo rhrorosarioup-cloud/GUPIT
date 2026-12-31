@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  computeBackoffDelayMs,
   createGeminiClient,
+  DEFAULT_GEMINI_MAX_RETRIES,
+  DEFAULT_GEMINI_RETRY_DELAYS_MS,
+  DEFAULT_GEMINI_TIMEOUT_MS,
   FALLBACK_GEMINI_MODEL,
   GeminiApiError,
   PRIMARY_GEMINI_MODEL,
+  TERTIARY_GEMINI_MODEL,
   type GeminiLogger,
 } from "./geminiClient.ts";
 
@@ -22,12 +27,15 @@ const SAMPLE_PAYLOAD: Record<string, unknown> = {
   ],
   generationConfig: {
     responseMimeType: "application/json",
-    thinkingConfig: { thinkingLevel: "minimal" },
+    thinkingConfig: { thinkingLevel: "MINIMAL" },
     maxOutputTokens: 1024,
   },
 };
 
-function makeSuccessResponse(jsonData: unknown, extraParts: Array<Record<string, unknown>> = []): Response {
+function makeSuccessResponse(
+  jsonData: unknown,
+  extraParts: Array<Record<string, unknown>> = [],
+): Response {
   return new Response(
     JSON.stringify({
       candidates: [
@@ -81,8 +89,25 @@ function extractModelFromUrl(url: string | URL | Request): string {
   return match ? decodeURIComponent(match[1]) : raw;
 }
 
-describe("createGeminiClient fallback strategy", () => {
-  it("succeeds on primary model (gemini-helium) without fallback and ignores thought parts", async () => {
+describe("createGeminiClient 3-model chain and retry strategy", () => {
+  it("exports expected default 3-model chain, 15s timeout, and bounded retry config", () => {
+    assert.equal(PRIMARY_GEMINI_MODEL, "gemini-3.5-flash-lite");
+    assert.equal(FALLBACK_GEMINI_MODEL, "gemini-3.8-flash");
+    assert.equal(TERTIARY_GEMINI_MODEL, "gemini-helium");
+    assert.equal(DEFAULT_GEMINI_TIMEOUT_MS, 15_000);
+    assert.equal(DEFAULT_GEMINI_MAX_RETRIES, 2);
+    assert.deepEqual([...DEFAULT_GEMINI_RETRY_DELAYS_MS], [1_000, 2_500]);
+
+    // Verify bounded jitter around ~1s (800-1200ms) and ~2.5s (2000-3000ms)
+    assert.equal(computeBackoffDelayMs(0, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 0), 800);
+    assert.equal(computeBackoffDelayMs(0, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 0.5), 1_000);
+    assert.equal(computeBackoffDelayMs(0, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 1), 1_200);
+    assert.equal(computeBackoffDelayMs(1, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 0), 2_000);
+    assert.equal(computeBackoffDelayMs(1, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 0.5), 2_500);
+    assert.equal(computeBackoffDelayMs(1, DEFAULT_GEMINI_RETRY_DELAYS_MS, () => 1), 3_000);
+  });
+
+  it("succeeds on primary model (gemini-3.5-flash-lite) without fallback and ignores thought parts", async () => {
     const calls: Array<{ model: string; body: string; apiKey: string | null }> = [];
     const { logger, warnings, errors } = createSpyLogger();
 
@@ -103,6 +128,7 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      sleep: async () => {},
     });
 
     const result = await client.generateJsonWithMeta<{ faceDetected: boolean; faceShape: string }>({
@@ -121,15 +147,66 @@ describe("createGeminiClient fallback strategy", () => {
     assert.equal(errors.length, 0);
   });
 
-  it("falls back to gemini-3.5-flash-lite on 429 rate limit with identical payload and logs warning", async () => {
+  it("retries up to 2 times with randomized exponential backoff on 503 before succeeding on the same model", async () => {
+    const calls: Array<{ model: string; signalAborted: boolean }> = [];
+    const delays: number[] = [];
+    const { logger, warnings, errors } = createSpyLogger();
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({
+        model: extractModelFromUrl(input),
+        signalAborted: Boolean(init?.signal?.aborted),
+      });
+      if (calls.length <= 2) {
+        return makeErrorResponse(503, "UNAVAILABLE", `Transient overload attempt ${calls.length}`);
+      }
+      return makeSuccessResponse({ recoveredOnRetry: true });
+    };
+
+    const client = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      fetchImpl,
+      logger,
+      random: () => 0.5,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    });
+
+    const result = await client.generateJsonWithMeta({
+      stage: "vision_extract",
+      payload: SAMPLE_PAYLOAD,
+    });
+
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [PRIMARY_GEMINI_MODEL, PRIMARY_GEMINI_MODEL, PRIMARY_GEMINI_MODEL],
+    );
+    assert.deepEqual(
+      calls.map((c) => c.signalAborted),
+      [false, false, false],
+    );
+    assert.deepEqual(delays, [1_000, 2_500]);
+    assert.equal(result.model, PRIMARY_GEMINI_MODEL);
+    assert.equal(result.usedFallback, false);
+    assert.deepEqual(result.data, { recoveredOnRetry: true });
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /httpStatus=503/);
+    assert.match(warnings[0], /Transient overload attempt 1/);
+    assert.match(warnings[1], /delayMs=2500/);
+    assert.equal(errors.length, 0);
+  });
+
+  it("retries 429 twice then falls back to gemini-3.8-flash with identical payload and logs status + error snippet", async () => {
     const calls: Array<{ model: string; body: string }> = [];
+    const delays: number[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const model = extractModelFromUrl(input);
       calls.push({ model, body: String(init?.body ?? "") });
       if (model === PRIMARY_GEMINI_MODEL) {
-        return makeErrorResponse(429, "RESOURCE_EXHAUSTED", "Quota exceeded for gemini-helium.");
+        return makeErrorResponse(429, "RESOURCE_EXHAUSTED", "Quota exceeded for flash-lite.");
       }
       return makeSuccessResponse({ recommendations: [{ hairstyleId: "textured-crop" }] });
     };
@@ -138,6 +215,10 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      random: () => 0.5,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
     const result = await client.generateJsonWithMeta({
@@ -145,39 +226,56 @@ describe("createGeminiClient fallback strategy", () => {
       payload: SAMPLE_PAYLOAD,
     });
 
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].model, PRIMARY_GEMINI_MODEL);
-    assert.equal(calls[1].model, FALLBACK_GEMINI_MODEL);
-    assert.equal(calls[1].body, calls[0].body);
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [
+        PRIMARY_GEMINI_MODEL,
+        PRIMARY_GEMINI_MODEL,
+        PRIMARY_GEMINI_MODEL,
+        FALLBACK_GEMINI_MODEL,
+      ],
+    );
+    assert.deepEqual(delays, [1_000, 2_500]);
+    assert.equal(calls[3].body, calls[0].body);
     assert.equal(result.model, FALLBACK_GEMINI_MODEL);
     assert.equal(result.usedFallback, true);
     assert.deepEqual(result.data, { recommendations: [{ hairstyleId: "textured-crop" }] });
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /429/);
-    assert.match(warnings[0], /RESOURCE_EXHAUSTED/);
-    assert.match(warnings[0], /gemini-helium/);
-    assert.match(warnings[0], /gemini-3\.5-flash-lite/);
-    assert.ok(!warnings[0].includes(TEST_API_KEY));
+    assert.equal(warnings.length, 3);
+    const fallbackLog = warnings[2];
+    assert.match(fallbackLog, /Gemini fallback triggered/);
+    assert.match(fallbackLog, /httpStatus=429/);
+    assert.match(fallbackLog, /RESOURCE_EXHAUSTED/);
+    assert.match(fallbackLog, /fromModel=gemini-3\.5-flash-lite/);
+    assert.match(fallbackLog, /toModel=gemini-3\.8-flash/);
+    assert.ok(!fallbackLog.includes(TEST_API_KEY));
     assert.equal(errors.length, 0);
   });
 
-  it("falls back to gemini-3.5-flash-lite on 503 server error and logs warning", async () => {
+  it("traverses full 3-model fallback chain (gemini-3.5-flash-lite -> gemini-3.8-flash -> gemini-helium) on persistent 503/429", async () => {
     const calls: Array<{ model: string; body: string }> = [];
+    const delays: number[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const model = extractModelFromUrl(input);
       calls.push({ model, body: String(init?.body ?? "") });
       if (model === PRIMARY_GEMINI_MODEL) {
-        return makeErrorResponse(503, "UNAVAILABLE", "Model overloaded.");
+        return makeErrorResponse(503, "UNAVAILABLE", "Primary overloaded.");
       }
-      return makeSuccessResponse({ ok: true });
+      if (model === FALLBACK_GEMINI_MODEL) {
+        return makeErrorResponse(429, "RESOURCE_EXHAUSTED", "Secondary rate limited.");
+      }
+      return makeSuccessResponse({ ok: true, servedBy: model });
     };
 
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      random: () => 0.25,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
     const result = await client.generateJsonWithMeta({
@@ -185,21 +283,37 @@ describe("createGeminiClient fallback strategy", () => {
       payload: SAMPLE_PAYLOAD,
     });
 
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].model, PRIMARY_GEMINI_MODEL);
-    assert.equal(calls[1].model, FALLBACK_GEMINI_MODEL);
-    assert.equal(calls[1].body, calls[0].body);
-    assert.equal(result.model, FALLBACK_GEMINI_MODEL);
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [
+        PRIMARY_GEMINI_MODEL,
+        PRIMARY_GEMINI_MODEL,
+        PRIMARY_GEMINI_MODEL,
+        FALLBACK_GEMINI_MODEL,
+        FALLBACK_GEMINI_MODEL,
+        FALLBACK_GEMINI_MODEL,
+        TERTIARY_GEMINI_MODEL,
+      ],
+    );
+    // 0.8 + 0.25 * 0.4 = 0.9x => 900ms, 2250ms per exhausted model
+    assert.deepEqual(delays, [900, 2_250, 900, 2_250]);
+    assert.equal(calls[6].body, calls[0].body);
+    assert.equal(result.model, TERTIARY_GEMINI_MODEL);
     assert.equal(result.usedFallback, true);
-    assert.deepEqual(result.data, { ok: true });
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /503/);
-    assert.match(warnings[0], /Model overloaded/);
+    assert.deepEqual(result.data, { ok: true, servedBy: TERTIARY_GEMINI_MODEL });
+
+    const fallbackLogs = warnings.filter((w) => w.includes("Gemini fallback triggered"));
+    assert.equal(fallbackLogs.length, 2);
+    assert.match(fallbackLogs[0], /fromModel=gemini-3\.5-flash-lite toModel=gemini-3\.8-flash httpStatus=503/);
+    assert.match(fallbackLogs[0], /Primary overloaded/);
+    assert.match(fallbackLogs[1], /fromModel=gemini-3\.8-flash toModel=gemini-helium httpStatus=429/);
+    assert.match(fallbackLogs[1], /Secondary rate limited/);
     assert.equal(errors.length, 0);
   });
 
-  it("falls back to gemini-3.5-flash-lite on request timeout and logs warning", async () => {
+  it("falls back immediately to gemini-3.8-flash on per-attempt AbortController timeout and logs warning", async () => {
     const calls: Array<{ model: string; body: string }> = [];
+    const delays: number[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -225,6 +339,9 @@ describe("createGeminiClient fallback strategy", () => {
       timeoutMs: 25,
       fetchImpl,
       logger,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
     const result = await client.generateJsonWithMeta({
@@ -232,9 +349,11 @@ describe("createGeminiClient fallback strategy", () => {
       payload: SAMPLE_PAYLOAD,
     });
 
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].model, PRIMARY_GEMINI_MODEL);
-    assert.equal(calls[1].model, FALLBACK_GEMINI_MODEL);
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL],
+    );
+    assert.deepEqual(delays, []);
     assert.equal(calls[1].body, calls[0].body);
     assert.equal(result.model, FALLBACK_GEMINI_MODEL);
     assert.equal(result.usedFallback, true);
@@ -244,8 +363,9 @@ describe("createGeminiClient fallback strategy", () => {
     assert.equal(errors.length, 0);
   });
 
-  it("does NOT fall back on 400 bad request and surfaces error directly", async () => {
+  it("does NOT retry or fall back on 400 bad request and surfaces error directly", async () => {
     const calls: string[] = [];
+    const delays: number[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
     const fetchImpl: typeof fetch = async (input) => {
@@ -257,6 +377,9 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
     await assert.rejects(
@@ -281,13 +404,14 @@ describe("createGeminiClient fallback strategy", () => {
     );
 
     assert.deepEqual(calls, [PRIMARY_GEMINI_MODEL]);
+    assert.deepEqual(delays, []);
     assert.equal(warnings.length, 0);
     assert.equal(errors.length, 1);
     assert.match(errors[0], /400/);
     assert.ok(!errors[0].includes(TEST_API_KEY));
   });
 
-  it("does NOT fall back on 400 invalid API key and surfaces auth error directly", async () => {
+  it("does NOT retry or fall back on 400 invalid API key and surfaces auth error directly", async () => {
     const calls: string[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
@@ -300,6 +424,7 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      sleep: async () => {},
     });
 
     await assert.rejects(
@@ -327,7 +452,7 @@ describe("createGeminiClient fallback strategy", () => {
     assert.ok(!errors[0].includes(TEST_API_KEY));
   });
 
-  it("does NOT fall back on 401 auth failure and surfaces error directly", async () => {
+  it("does NOT retry or fall back on 401 auth failure and surfaces error directly", async () => {
     const calls: string[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
@@ -340,6 +465,7 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      sleep: async () => {},
     });
 
     await assert.rejects(
@@ -365,7 +491,7 @@ describe("createGeminiClient fallback strategy", () => {
     assert.match(errors[0], /401/);
   });
 
-  it("does NOT fall back on 403 permission denied and surfaces auth error directly", async () => {
+  it("does NOT retry or fall back on 403 permission denied and surfaces auth error directly", async () => {
     const calls: string[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
@@ -378,6 +504,7 @@ describe("createGeminiClient fallback strategy", () => {
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      sleep: async () => {},
     });
 
     await assert.rejects(
@@ -403,8 +530,9 @@ describe("createGeminiClient fallback strategy", () => {
     assert.match(errors[0], /403/);
   });
 
-  it("surfaces error and retains primaryError when both primary and fallback models fail", async () => {
+  it("surfaces error and retains primaryError when all 3 models fail with 503/429", async () => {
     const calls: string[] = [];
+    const delays: number[] = [];
     const { logger, warnings, errors } = createSpyLogger();
 
     const fetchImpl: typeof fetch = async (input) => {
@@ -413,13 +541,20 @@ describe("createGeminiClient fallback strategy", () => {
       if (model === PRIMARY_GEMINI_MODEL) {
         return makeErrorResponse(429, "RESOURCE_EXHAUSTED", "Primary quota exceeded.");
       }
-      return makeErrorResponse(503, "UNAVAILABLE", "Fallback temporarily unavailable.");
+      if (model === FALLBACK_GEMINI_MODEL) {
+        return makeErrorResponse(503, "UNAVAILABLE", "Secondary model overloaded.");
+      }
+      return makeErrorResponse(503, "UNAVAILABLE", "Tertiary model unavailable.");
     };
 
     const client = createGeminiClient({
       apiKey: TEST_API_KEY,
       fetchImpl,
       logger,
+      random: () => 0.5,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
     await assert.rejects(
@@ -432,7 +567,7 @@ describe("createGeminiClient fallback strategy", () => {
         assert.ok(err instanceof GeminiApiError);
         assert.equal(err.status, 503);
         assert.equal(err.upstreamStatus, 503);
-        assert.equal(err.model, FALLBACK_GEMINI_MODEL);
+        assert.equal(err.model, TERTIARY_GEMINI_MODEL);
         assert.equal(err.retryable, true);
         assert.ok(err.primaryError instanceof GeminiApiError);
         assert.equal(err.primaryError.model, PRIMARY_GEMINI_MODEL);
@@ -441,11 +576,24 @@ describe("createGeminiClient fallback strategy", () => {
       },
     );
 
-    assert.deepEqual(calls, [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
-    assert.equal(warnings.length, 1);
+    assert.deepEqual(calls, [
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      PRIMARY_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      FALLBACK_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+      TERTIARY_GEMINI_MODEL,
+    ]);
+    assert.deepEqual(delays, [1_000, 2_500, 1_000, 2_500, 1_000, 2_500]);
+    // 2 retries * 3 models + 2 model fallbacks = 8 warnings
+    assert.equal(warnings.length, 8);
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /primaryModel=gemini-helium/);
-    assert.match(errors[0], /fallbackModel=gemini-3\.5-flash-lite/);
+    assert.match(errors[0], /primaryModel=gemini-3\.5-flash-lite/);
+    assert.match(errors[0], /finalModel=gemini-helium/);
+    assert.match(errors[0], /gemini-3\.8-flash/);
     assert.ok(!errors[0].includes(TEST_API_KEY));
   });
 });
