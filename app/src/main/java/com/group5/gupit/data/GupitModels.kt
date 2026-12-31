@@ -1,6 +1,80 @@
 package com.group5.gupit.data
 
 /**
+ * Strict 3-role model matching `public.profiles.role` in `API_CONTRACT.md`.
+ */
+enum class UserRole(
+    val apiValue: String,
+    val badgeLabel: String
+) {
+    CUSTOMER("customer", "CUSTOMER"),
+    BARBER_OWNER("barber_owner", "BARBER OWNER"),
+    SYSTEM_ADMIN("system_admin", "SYSTEM ADMIN");
+
+    companion object {
+        fun fromApiValue(raw: String?): UserRole? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+/**
+ * Public sign-up role selector. Strictly excludes `system_admin`.
+ */
+enum class SignUpRole(
+    val apiValue: String,
+    val title: String,
+    val subtitle: String
+) {
+    CUSTOMER(
+        apiValue = "customer",
+        title = "Customer",
+        subtitle = "Face scan & saved styles"
+    ),
+    BARBER_OWNER(
+        apiValue = "barber_owner",
+        title = "Barbershop Owner / Barber",
+        subtitle = "Queue, shop & Cut Card QR"
+    )
+}
+
+/**
+ * User profile row from `public.profiles`.
+ */
+data class UserProfile(
+    val id: String,
+    val email: String,
+    val fullName: String,
+    val role: UserRole,
+    val createdAt: String = "",
+    val updatedAt: String = ""
+)
+
+/**
+ * Asia/Manila daily AI scan quota summary returned by `gupit-analyze` or computed from `ai_usage_logs`.
+ */
+data class DailyScanQuota(
+    val dailyLimit: Int = DEFAULT_DAILY_LIMIT,
+    val usedToday: Int = 0,
+    val remaining: Int = DEFAULT_DAILY_LIMIT,
+    val resetsAt: String = ""
+) {
+    val isExhausted: Boolean
+        get() = remaining <= 0
+
+    companion object {
+        const val DEFAULT_DAILY_LIMIT = 5
+    }
+}
+
+/**
+ * Outcome of an email/password sign-up request.
+ */
+sealed interface SignUpResult {
+    data class NeedsEmailVerification(val email: String) : SignUpResult
+    data class VerifiedSession(val session: SupabaseSession) : SignUpResult
+}
+
+/**
  * Facial and hair traits extracted by the backend analysis pipeline.
  */
 data class FaceAnalysis(
@@ -113,7 +187,8 @@ data class HairstyleRecommendation(
  */
 data class AnalyzeResponse(
     val analysis: FaceAnalysis,
-    val recommendations: List<HairstyleRecommendation>
+    val recommendations: List<HairstyleRecommendation>,
+    val quota: DailyScanQuota? = null
 )
 
 /**
@@ -144,16 +219,17 @@ data class SavedHairstyle(
 )
 
 /**
- * Persisted Supabase anonymous session credentials.
+ * Persisted Supabase authenticated session credentials.
  */
 data class SupabaseSession(
     val accessToken: String,
     val refreshToken: String,
     val userId: String,
+    val email: String = "",
     val expiresAtEpochSec: Long
 ) {
     override fun toString(): String =
-        "SupabaseSession(userId=$userId, expiresAtEpochSec=$expiresAtEpochSec, accessToken=<redacted>, refreshToken=<redacted>)"
+        "SupabaseSession(userId=$userId, email=$email, expiresAtEpochSec=$expiresAtEpochSec, accessToken=<redacted>, refreshToken=<redacted>)"
 }
 
 /**
@@ -162,10 +238,15 @@ data class SupabaseSession(
 enum class GupitErrorKind {
     OFFLINE,
     RATE_LIMITED,
+    DAILY_LIMIT_REACHED,
     SERVICE_UNAVAILABLE,
     NO_FACE_DETECTED,
     INVALID_IMAGE,
     UNAUTHORIZED,
+    EMAIL_NOT_VERIFIED,
+    INVALID_CREDENTIALS,
+    USER_ALREADY_EXISTS,
+    PROFILE_NOT_FOUND,
     MISSING_CONFIG,
     UNEXPECTED
 }
@@ -179,5 +260,6 @@ class GupitApiException(
     val retryable: Boolean = false,
     val httpStatus: Int? = null,
     val errorCode: String? = null,
+    val quota: DailyScanQuota? = null,
     cause: Throwable? = null
 ) : Exception(userMessage, cause)

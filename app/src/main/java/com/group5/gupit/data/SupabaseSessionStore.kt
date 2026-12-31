@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * Local persistence for anonymous Supabase session credentials using app-private preferences.
+ * Local persistence for authenticated Supabase session credentials using app-private preferences.
  */
 class SupabaseSessionStore(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
@@ -16,6 +16,7 @@ class SupabaseSessionStore(context: Context) {
         val accessToken = prefs.getString(KEY_ACCESS_TOKEN, null)?.trim().orEmpty()
         val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, null)?.trim().orEmpty()
         val userId = prefs.getString(KEY_USER_ID, null)?.trim().orEmpty()
+        val email = prefs.getString(KEY_EMAIL, null)?.trim().orEmpty()
         val expiresAtEpochSec = prefs.getLong(KEY_EXPIRES_AT_EPOCH_SEC, 0L)
 
         if (accessToken.isBlank() || userId.isBlank() || expiresAtEpochSec <= 0L) {
@@ -26,6 +27,7 @@ class SupabaseSessionStore(context: Context) {
             accessToken = accessToken,
             refreshToken = refreshToken,
             userId = userId,
+            email = email,
             expiresAtEpochSec = expiresAtEpochSec
         )
     }
@@ -35,6 +37,7 @@ class SupabaseSessionStore(context: Context) {
             .putString(KEY_ACCESS_TOKEN, session.accessToken)
             .putString(KEY_REFRESH_TOKEN, session.refreshToken)
             .putString(KEY_USER_ID, session.userId)
+            .putString(KEY_EMAIL, session.email)
             .putLong(KEY_EXPIRES_AT_EPOCH_SEC, session.expiresAtEpochSec)
             .apply()
     }
@@ -53,6 +56,7 @@ class SupabaseSessionStore(context: Context) {
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_USER_ID = "user_id"
+        private const val KEY_EMAIL = "email"
         private const val KEY_EXPIRES_AT_EPOCH_SEC = "expires_at_epoch_sec"
         const val EXPIRY_BUFFER_SECONDS = 60L
     }

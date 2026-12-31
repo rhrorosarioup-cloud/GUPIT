@@ -23,12 +23,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.dp
@@ -40,7 +42,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.group5.gupit.data.AnalyzeResponse
+import com.group5.gupit.data.DailyScanQuota
 import com.group5.gupit.data.GupitApiException
+import com.group5.gupit.data.GupitErrorKind
 import com.group5.gupit.data.HairstyleDetails
 import com.group5.gupit.data.HairstyleRecommendation
 import com.group5.gupit.data.ImagePayloadEncoder
@@ -48,12 +52,29 @@ import com.group5.gupit.data.ProfileOverride
 import com.group5.gupit.data.ProfileTrait
 import com.group5.gupit.data.SavedHairstyle
 import com.group5.gupit.data.ScanPreferences
+import com.group5.gupit.data.SignUpResult
+import com.group5.gupit.data.SignUpRole
 import com.group5.gupit.data.SupabaseApiClient
 import com.group5.gupit.data.SupabaseSessionStore
+import com.group5.gupit.data.UserProfile
+import com.group5.gupit.data.UserRole
+import com.group5.gupit.ui.components.AccountSessionBar
+import com.group5.gupit.ui.screens.AdminMetricsScreen
+import com.group5.gupit.ui.screens.AdminReportsScreen
+import com.group5.gupit.ui.screens.AdminShopsScreen
+import com.group5.gupit.ui.screens.AdminStylesScreen
+import com.group5.gupit.ui.screens.BarberCutCardQrScreen
+import com.group5.gupit.ui.screens.BarberQueueScreen
+import com.group5.gupit.ui.screens.BarberShopScreen
+import com.group5.gupit.ui.screens.CustomerShopsScreen
 import com.group5.gupit.ui.screens.HomeScreen
 import com.group5.gupit.ui.screens.ResultsScreen
 import com.group5.gupit.ui.screens.SavedScreen
 import com.group5.gupit.ui.screens.ScanScreen
+import com.group5.gupit.ui.screens.SessionRestoreScreen
+import com.group5.gupit.ui.screens.SignInScreen
+import com.group5.gupit.ui.screens.SignUpScreen
+import com.group5.gupit.ui.screens.VerifyEmailScreen
 import com.group5.gupit.ui.theme.GupitBorder
 import com.group5.gupit.ui.theme.GupitMutedText
 import com.group5.gupit.ui.theme.GupitSurface
@@ -65,11 +86,350 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+private sealed interface RootAuthState {
+    data class Restoring(val errorMessage: String? = null) : RootAuthState
+    data object Unauthenticated : RootAuthState
+    data class Authenticated(val profile: UserProfile) : RootAuthState
+}
+
 /**
- * Root navigation shell hosting the monochrome bottom bar, Snackbar host, and screen routes.
+ * Root application router enforcing email-verified Supabase authentication and strict
+ * 3-role navigation isolation (`customer`, `barber_owner`, `system_admin`).
  */
 @Composable
 fun GupitApp(
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val isInspectionMode = LocalInspectionMode.current
+    val coroutineScope = rememberCoroutineScope()
+
+    val apiClient = remember(context, isInspectionMode) {
+        if (isInspectionMode) {
+            null
+        } else {
+            val sessionStore = SupabaseSessionStore(context.applicationContext)
+            SupabaseApiClient(sessionStore = sessionStore)
+        }
+    }
+
+    var authState by remember {
+        mutableStateOf<RootAuthState>(
+            when {
+                isInspectionMode -> RootAuthState.Unauthenticated
+                apiClient?.hasPersistedSession() == true -> RootAuthState.Restoring()
+                else -> RootAuthState.Unauthenticated
+            }
+        )
+    }
+    var isSigningOut by remember { mutableStateOf(false) }
+    var signInNoticeMessage by remember { mutableStateOf<String?>(null) }
+    var restoreAttempt by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(apiClient, isInspectionMode, restoreAttempt) {
+        if (isInspectionMode || apiClient == null) return@LaunchedEffect
+        if (authState !is RootAuthState.Restoring) return@LaunchedEffect
+        try {
+            val restoredProfile = apiClient.restoreAuthenticatedProfile()
+            authState = if (restoredProfile != null) {
+                signInNoticeMessage = null
+                RootAuthState.Authenticated(restoredProfile)
+            } else {
+                RootAuthState.Unauthenticated
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GupitApiException) {
+            authState = if (e.kind == GupitErrorKind.UNAUTHORIZED || e.kind == GupitErrorKind.EMAIL_NOT_VERIFIED) {
+                RootAuthState.Unauthenticated
+            } else {
+                RootAuthState.Restoring(errorMessage = e.userMessage)
+            }
+        } catch (_: Exception) {
+            authState = RootAuthState.Restoring(
+                errorMessage = "Could not verify your saved session. Check your connection and try again."
+            )
+        }
+    }
+
+    fun performSignOut(notice: String? = null) {
+        if (isSigningOut) return
+        val client = apiClient
+        isSigningOut = true
+        coroutineScope.launch {
+            try {
+                client?.signOut()
+            } finally {
+                isSigningOut = false
+                signInNoticeMessage = notice
+                authState = RootAuthState.Unauthenticated
+            }
+        }
+    }
+
+    when (val state = authState) {
+        is RootAuthState.Restoring -> {
+            SessionRestoreScreen(
+                errorMessage = state.errorMessage,
+                onRetry = {
+                    authState = RootAuthState.Restoring(errorMessage = null)
+                    restoreAttempt += 1
+                },
+                onSignOut = {
+                    performSignOut()
+                },
+                modifier = modifier
+            )
+        }
+
+        RootAuthState.Unauthenticated -> {
+            AuthFlowHost(
+                apiClient = apiClient,
+                initialNoticeMessage = signInNoticeMessage,
+                onDismissNotice = { signInNoticeMessage = null },
+                onAuthenticated = { profile ->
+                    signInNoticeMessage = null
+                    authState = RootAuthState.Authenticated(profile)
+                },
+                modifier = modifier
+            )
+        }
+
+        is RootAuthState.Authenticated -> {
+            val profile = state.profile
+            key(profile.id, profile.role) {
+                when (profile.role) {
+                    UserRole.CUSTOMER -> CustomerShell(
+                        profile = profile,
+                        apiClient = apiClient,
+                        isSigningOut = isSigningOut,
+                        onSignOut = { performSignOut() },
+                        onSessionExpired = { message -> performSignOut(notice = message) },
+                        modifier = modifier
+                    )
+
+                    UserRole.BARBER_OWNER -> BarberConsoleShell(
+                        profile = profile,
+                        isSigningOut = isSigningOut,
+                        onSignOut = { performSignOut() },
+                        modifier = modifier
+                    )
+
+                    UserRole.SYSTEM_ADMIN -> AdminDashboardShell(
+                        profile = profile,
+                        isSigningOut = isSigningOut,
+                        onSignOut = { performSignOut() },
+                        modifier = modifier
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthFlowHost(
+    apiClient: SupabaseApiClient?,
+    initialNoticeMessage: String?,
+    onDismissNotice: () -> Unit,
+    onAuthenticated: (UserProfile) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val authNavController = rememberNavController()
+    val coroutineScope = rememberCoroutineScope()
+
+    var isSubmitting by remember { mutableStateOf(false) }
+    var signInError by remember { mutableStateOf<String?>(null) }
+    var isUnverifiedSignInError by remember { mutableStateOf(false) }
+    var signUpError by remember { mutableStateOf<String?>(null) }
+    var prefillEmail by remember { mutableStateOf("") }
+    var pendingVerificationEmail by remember { mutableStateOf("") }
+    var isResendingVerification by remember { mutableStateOf(false) }
+    var resendFeedback by remember { mutableStateOf<String?>(null) }
+    var resendError by remember { mutableStateOf<String?>(null) }
+
+    fun navigateToSignIn() {
+        signUpError = null
+        resendFeedback = null
+        resendError = null
+        val popped = authNavController.popBackStack(
+            route = AuthRoutes.SIGN_IN,
+            inclusive = false
+        )
+        if (!popped) {
+            authNavController.navigate(AuthRoutes.SIGN_IN) {
+                popUpTo(authNavController.graph.findStartDestination().id) {
+                    inclusive = true
+                }
+                launchSingleTop = true
+            }
+        }
+    }
+
+    fun openVerifyEmail(email: String) {
+        pendingVerificationEmail = email.trim()
+        prefillEmail = email.trim()
+        resendFeedback = null
+        resendError = null
+        signInError = null
+        isUnverifiedSignInError = false
+        signUpError = null
+        authNavController.navigate(AuthRoutes.VERIFY_EMAIL) {
+            launchSingleTop = true
+        }
+    }
+
+    NavHost(
+        navController = authNavController,
+        startDestination = AuthRoutes.SIGN_IN,
+        modifier = modifier.fillMaxSize()
+    ) {
+        composable(AuthRoutes.SIGN_IN) {
+            SignInScreen(
+                initialEmail = prefillEmail,
+                isLoading = isSubmitting,
+                errorMessage = signInError,
+                isUnverifiedEmailError = isUnverifiedSignInError,
+                infoMessage = initialNoticeMessage,
+                onSignIn = { email, password ->
+                    val client = apiClient ?: return@SignInScreen
+                    if (isSubmitting) return@SignInScreen
+                    isSubmitting = true
+                    signInError = null
+                    isUnverifiedSignInError = false
+                    onDismissNotice()
+                    prefillEmail = email
+                    coroutineScope.launch {
+                        try {
+                            val profile = client.signIn(email = email, password = password)
+                            isSubmitting = false
+                            onAuthenticated(profile)
+                        } catch (e: CancellationException) {
+                            isSubmitting = false
+                            throw e
+                        } catch (e: GupitApiException) {
+                            isSubmitting = false
+                            signInError = e.userMessage
+                            isUnverifiedSignInError = e.kind == GupitErrorKind.EMAIL_NOT_VERIFIED
+                        } catch (_: Exception) {
+                            isSubmitting = false
+                            signInError = "Unable to sign in right now. Please try again."
+                            isUnverifiedSignInError = false
+                        }
+                    }
+                },
+                onOpenVerifyEmail = { email ->
+                    openVerifyEmail(email)
+                },
+                onNavigateToSignUp = {
+                    signInError = null
+                    isUnverifiedSignInError = false
+                    signUpError = null
+                    onDismissNotice()
+                    authNavController.navigate(AuthRoutes.SIGN_UP) {
+                        launchSingleTop = true
+                    }
+                },
+                onClearError = {
+                    signInError = null
+                    isUnverifiedSignInError = false
+                }
+            )
+        }
+
+        composable(AuthRoutes.SIGN_UP) {
+            SignUpScreen(
+                isLoading = isSubmitting,
+                errorMessage = signUpError,
+                onSignUp = { fullName: String, email: String, password: String, role: SignUpRole ->
+                    val client = apiClient ?: return@SignUpScreen
+                    if (isSubmitting) return@SignUpScreen
+                    isSubmitting = true
+                    signUpError = null
+                    onDismissNotice()
+                    coroutineScope.launch {
+                        try {
+                            when (val result = client.signUp(fullName, email, password, role)) {
+                                is SignUpResult.NeedsEmailVerification -> {
+                                    isSubmitting = false
+                                    openVerifyEmail(result.email)
+                                }
+
+                                is SignUpResult.VerifiedSession -> {
+                                    val profile = client.fetchProfile()
+                                    isSubmitting = false
+                                    onAuthenticated(profile)
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            isSubmitting = false
+                            throw e
+                        } catch (e: GupitApiException) {
+                            isSubmitting = false
+                            signUpError = e.userMessage
+                        } catch (_: Exception) {
+                            isSubmitting = false
+                            signUpError = "Unable to create your account right now. Please try again."
+                        }
+                    }
+                },
+                onNavigateToSignIn = {
+                    navigateToSignIn()
+                },
+                onClearError = {
+                    signUpError = null
+                }
+            )
+        }
+
+        composable(AuthRoutes.VERIFY_EMAIL) {
+            VerifyEmailScreen(
+                email = pendingVerificationEmail,
+                isResending = isResendingVerification,
+                resendFeedback = resendFeedback,
+                resendError = resendError,
+                onResendVerification = {
+                    val client = apiClient ?: return@VerifyEmailScreen
+                    if (isResendingVerification || pendingVerificationEmail.isBlank()) {
+                        return@VerifyEmailScreen
+                    }
+                    isResendingVerification = true
+                    resendFeedback = null
+                    resendError = null
+                    coroutineScope.launch {
+                        try {
+                            client.resendVerificationEmail(pendingVerificationEmail)
+                            resendFeedback = "Verification email resent. Check your inbox and spam folder."
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: GupitApiException) {
+                            resendError = e.userMessage
+                        } catch (_: Exception) {
+                            resendError = "Could not resend verification email. Please try again."
+                        } finally {
+                            isResendingVerification = false
+                        }
+                    }
+                },
+                onBackToSignIn = {
+                    navigateToSignIn()
+                }
+            )
+        }
+    }
+}
+
+/**
+ * Isolated Customer shell (`role == customer`):
+ * Home / Scan (+ Results) / Saved (scoped to `auth.uid()`) / Shops placeholder.
+ */
+@Composable
+private fun CustomerShell(
+    profile: UserProfile,
+    apiClient: SupabaseApiClient?,
+    isSigningOut: Boolean,
+    onSignOut: () -> Unit,
+    onSessionExpired: (String) -> Unit,
     modifier: Modifier = Modifier,
     navController: NavHostController = rememberNavController()
 ) {
@@ -81,15 +441,6 @@ fun GupitApp(
     val currentDestination = navBackStackEntry?.destination
     val currentRoute = currentDestination?.route
 
-    val apiClient = remember(context, isInspectionMode) {
-        if (isInspectionMode) {
-            null
-        } else {
-            val sessionStore = SupabaseSessionStore(context.applicationContext)
-            SupabaseApiClient(sessionStore = sessionStore)
-        }
-    }
-
     var latestAnalyzeResponse by remember { mutableStateOf<AnalyzeResponse?>(null) }
     var scanPreferences by remember { mutableStateOf(ScanPreferences()) }
     var isAnalyzing by remember { mutableStateOf(false) }
@@ -100,6 +451,9 @@ fun GupitApp(
     var scanResetToken by remember { mutableIntStateOf(0) }
     var activeAnalysisJob by remember { mutableStateOf<Job?>(null) }
     var activeReanalyzeJob by remember { mutableStateOf<Job?>(null) }
+
+    var dailyQuota by remember { mutableStateOf<DailyScanQuota?>(null) }
+    var isQuotaLoading by remember { mutableStateOf(false) }
 
     var savedHairstyles by remember { mutableStateOf<List<SavedHairstyle>>(emptyList()) }
     var isSavedLoading by remember { mutableStateOf(false) }
@@ -115,6 +469,33 @@ fun GupitApp(
                 message = message,
                 duration = SnackbarDuration.Short
             )
+        }
+    }
+
+    fun handlePossibleSessionExpiry(error: GupitApiException): Boolean {
+        if (error.kind == GupitErrorKind.UNAUTHORIZED) {
+            onSessionExpired("Your session expired. Please sign in again.")
+            return true
+        }
+        return false
+    }
+
+    fun refreshDailyQuota() {
+        val client = apiClient ?: return
+        if (isQuotaLoading) return
+        isQuotaLoading = true
+        coroutineScope.launch {
+            try {
+                dailyQuota = client.fetchTodayScanQuota()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GupitApiException) {
+                handlePossibleSessionExpiry(e)
+            } catch (_: Exception) {
+                // Keep previously loaded quota state if transient fetch fails.
+            } finally {
+                isQuotaLoading = false
+            }
         }
     }
 
@@ -146,7 +527,9 @@ fun GupitApp(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GupitApiException) {
-                savedErrorMessage = e.userMessage
+                if (!handlePossibleSessionExpiry(e)) {
+                    savedErrorMessage = e.userMessage
+                }
             } catch (_: Exception) {
                 savedErrorMessage = "Could not load saved hairstyles. Please try again."
             } finally {
@@ -173,11 +556,11 @@ fun GupitApp(
     fun navigateToFreshScan() {
         resetScanSession()
         val poppedToScan = navController.popBackStack(
-            route = GupitDestination.Scan.route,
+            route = CustomerDestination.Scan.route,
             inclusive = false
         )
         if (!poppedToScan) {
-            navController.navigate(GupitDestination.Scan.route) {
+            navController.navigate(CustomerDestination.Scan.route) {
                 popUpTo(navController.graph.findStartDestination().id) {
                     saveState = false
                 }
@@ -187,19 +570,19 @@ fun GupitApp(
         }
     }
 
-    fun navigateToTab(destination: GupitDestination) {
+    fun navigateToTab(destination: CustomerDestination) {
         val activeRoute = navController.currentDestination?.route
         if (activeRoute == destination.route) return
 
-        if (destination == GupitDestination.Scan) {
-            if (activeRoute == GupitDestination.RESULTS_ROUTE) {
+        if (destination == CustomerDestination.Scan) {
+            if (activeRoute == CustomerDestination.RESULTS_ROUTE) {
                 navigateToFreshScan()
             } else {
                 resetScanSession()
-                navController.navigate(GupitDestination.Scan.route) {
+                navController.navigate(CustomerDestination.Scan.route) {
                     popUpTo(navController.graph.findStartDestination().id) {
-                        saveState = activeRoute != GupitDestination.RESULTS_ROUTE &&
-                            activeRoute != GupitDestination.Scan.route
+                        saveState = activeRoute != CustomerDestination.RESULTS_ROUTE &&
+                            activeRoute != CustomerDestination.Scan.route
                     }
                     launchSingleTop = true
                     restoreState = false
@@ -208,12 +591,12 @@ fun GupitApp(
             return
         }
 
-        val leavingResults = activeRoute == GupitDestination.RESULTS_ROUTE
+        val leavingResults = activeRoute == CustomerDestination.RESULTS_ROUTE
         if (leavingResults) {
             resetScanSession()
         }
         val shouldSaveCurrentState = !leavingResults &&
-            activeRoute != GupitDestination.Scan.route
+            activeRoute != CustomerDestination.Scan.route
 
         navController.navigate(destination.route) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -226,7 +609,7 @@ fun GupitApp(
 
     fun analyzePhoto(photoFile: File) {
         val client = apiClient ?: return
-        if (isAnalyzing) return
+        if (isAnalyzing || dailyQuota?.isExhausted == true) return
         isAnalyzing = true
         analysisError = null
         isAnalysisErrorRetryable = false
@@ -242,6 +625,9 @@ fun GupitApp(
                 activeReanalyzeJob?.cancel()
                 activeReanalyzeJob = null
                 latestAnalyzeResponse = response
+                response.quota?.let { updatedQuota ->
+                    dailyQuota = updatedQuota
+                }
                 isProfileAdjusted = false
                 isReanalyzing = false
                 photoFile.delete()
@@ -258,7 +644,7 @@ fun GupitApp(
                     }
                 }
 
-                navController.navigate(GupitDestination.RESULTS_ROUTE) {
+                navController.navigate(CustomerDestination.RESULTS_ROUTE) {
                     launchSingleTop = true
                 }
             } catch (e: CancellationException) {
@@ -266,8 +652,22 @@ fun GupitApp(
                 throw e
             } catch (e: GupitApiException) {
                 isAnalyzing = false
-                analysisError = e.userMessage
-                isAnalysisErrorRetryable = e.retryable
+                if (handlePossibleSessionExpiry(e)) return@launch
+                if (e.kind == GupitErrorKind.DAILY_LIMIT_REACHED) {
+                    dailyQuota = e.quota ?: dailyQuota?.copy(
+                        usedToday = dailyQuota?.dailyLimit ?: DailyScanQuota.DEFAULT_DAILY_LIMIT,
+                        remaining = 0
+                    ) ?: DailyScanQuota(
+                        dailyLimit = DailyScanQuota.DEFAULT_DAILY_LIMIT,
+                        usedToday = DailyScanQuota.DEFAULT_DAILY_LIMIT,
+                        remaining = 0
+                    )
+                    analysisError = e.userMessage
+                    isAnalysisErrorRetryable = false
+                } else {
+                    analysisError = e.userMessage
+                    isAnalysisErrorRetryable = e.retryable
+                }
             } catch (_: Exception) {
                 isAnalyzing = false
                 analysisError = "Something went wrong while analyzing your photo. Please try again."
@@ -321,6 +721,9 @@ fun GupitApp(
                     preferences = preferencesSnapshot
                 )
                 latestAnalyzeResponse = updatedResponse
+                updatedResponse.quota?.let { updatedQuota ->
+                    dailyQuota = updatedQuota
+                }
                 isProfileAdjusted = true
                 isReanalyzing = false
             } catch (e: CancellationException) {
@@ -330,7 +733,9 @@ fun GupitApp(
                 latestAnalyzeResponse = previousResponse
                 isProfileAdjusted = previousAdjusted
                 isReanalyzing = false
-                showTransientMessage(e.userMessage)
+                if (!handlePossibleSessionExpiry(e)) {
+                    showTransientMessage(e.userMessage)
+                }
             } catch (_: Exception) {
                 latestAnalyzeResponse = previousResponse
                 isProfileAdjusted = previousAdjusted
@@ -381,7 +786,9 @@ fun GupitApp(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GupitApiException) {
-                showTransientMessage(e.userMessage)
+                if (!handlePossibleSessionExpiry(e)) {
+                    showTransientMessage(e.userMessage)
+                }
             } catch (_: Exception) {
                 showTransientMessage("Could not save hairstyle. Please try again.")
             } finally {
@@ -403,7 +810,9 @@ fun GupitApp(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GupitApiException) {
-                showTransientMessage(e.userMessage)
+                if (!handlePossibleSessionExpiry(e)) {
+                    showTransientMessage(e.userMessage)
+                }
             } catch (_: Exception) {
                 showTransientMessage("Could not remove saved hairstyle. Please try again.")
             } finally {
@@ -412,19 +821,34 @@ fun GupitApp(
         }
     }
 
+    LaunchedEffect(profile.id, isInspectionMode) {
+        if (!isInspectionMode) {
+            refreshDailyQuota()
+        }
+    }
+
     LaunchedEffect(currentRoute, isInspectionMode) {
-        if (!isInspectionMode &&
-            currentRoute == GupitDestination.Saved.route &&
-            !hasLoadedSavedOnce &&
-            !isSavedLoading
-        ) {
-            refreshSavedHairstyles()
+        if (isInspectionMode) return@LaunchedEffect
+        when (currentRoute) {
+            CustomerDestination.Scan.route -> refreshDailyQuota()
+            CustomerDestination.Saved.route -> {
+                if (!hasLoadedSavedOnce && !isSavedLoading) {
+                    refreshSavedHairstyles()
+                }
+            }
         }
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            AccountSessionBar(
+                profile = profile,
+                isSigningOut = isSigningOut,
+                onSignOut = onSignOut
+            )
+        },
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
@@ -436,9 +860,14 @@ fun GupitApp(
             }
         },
         bottomBar = {
-            GupitBottomBar(
+            MonochromeBottomBar(
+                items = CustomerDestination.entries,
+                labelOf = { it.label },
+                iconOf = { it.icon },
                 isSelected = { destination ->
-                    currentDestination?.hierarchy?.any { it.route == destination.route } == true
+                    currentDestination?.hierarchy?.any { it.route == destination.route } == true ||
+                        (destination == CustomerDestination.Scan &&
+                            currentRoute == CustomerDestination.RESULTS_ROUTE)
                 },
                 onSelect = { destination ->
                     navigateToTab(destination)
@@ -448,23 +877,25 @@ fun GupitApp(
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = GupitDestination.Home.route,
+            startDestination = CustomerDestination.Home.route,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            composable(GupitDestination.Home.route) {
+            composable(CustomerDestination.Home.route) {
                 HomeScreen(
                     onStartScan = {
-                        navigateToTab(GupitDestination.Scan)
+                        navigateToTab(CustomerDestination.Scan)
                     }
                 )
             }
-            composable(GupitDestination.Scan.route) {
+            composable(CustomerDestination.Scan.route) {
                 ScanScreen(
                     isAnalyzing = isAnalyzing,
                     analysisError = analysisError,
                     isAnalysisErrorRetryable = isAnalysisErrorRetryable,
+                    dailyQuota = dailyQuota,
+                    isQuotaLoading = isQuotaLoading,
                     preferences = scanPreferences,
                     onPreferencesChange = { updated ->
                         scanPreferences = updated
@@ -479,7 +910,7 @@ fun GupitApp(
                     scanResetToken = scanResetToken
                 )
             }
-            composable(GupitDestination.RESULTS_ROUTE) {
+            composable(CustomerDestination.RESULTS_ROUTE) {
                 BackHandler {
                     navigateToFreshScan()
                 }
@@ -506,7 +937,7 @@ fun GupitApp(
                     }
                 )
             }
-            composable(GupitDestination.Saved.route) {
+            composable(CustomerDestination.Saved.route) {
                 SavedScreen(
                     savedHairstyles = savedHairstyles,
                     isLoading = isSavedLoading,
@@ -522,18 +953,159 @@ fun GupitApp(
                         copyBarberNotes(styleName, localAlias, barberNotes)
                     },
                     onStartScan = {
-                        navigateToTab(GupitDestination.Scan)
+                        navigateToTab(CustomerDestination.Scan)
                     }
                 )
+            }
+            composable(CustomerDestination.Shops.route) {
+                CustomerShopsScreen()
+            }
+        }
+    }
+}
+
+/**
+ * Isolated Barber Console shell (`role == barber_owner`):
+ * Dedicated tabs (`Queue`, `Shop`, `Cut Card QR`) with zero overlap with `system_admin`.
+ */
+@Composable
+private fun BarberConsoleShell(
+    profile: UserProfile,
+    isSigningOut: Boolean,
+    onSignOut: () -> Unit,
+    modifier: Modifier = Modifier,
+    navController: NavHostController = rememberNavController()
+) {
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentDestination = navBackStackEntry?.destination
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            AccountSessionBar(
+                profile = profile,
+                isSigningOut = isSigningOut,
+                onSignOut = onSignOut
+            )
+        },
+        bottomBar = {
+            MonochromeBottomBar(
+                items = BarberDestination.entries,
+                labelOf = { it.label },
+                iconOf = { it.icon },
+                isSelected = { destination ->
+                    currentDestination?.hierarchy?.any { it.route == destination.route } == true
+                },
+                onSelect = { destination ->
+                    if (navController.currentDestination?.route == destination.route) return@MonochromeBottomBar
+                    navController.navigate(destination.route) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = BarberDestination.Queue.route,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            composable(BarberDestination.Queue.route) {
+                BarberQueueScreen(ownerName = profile.fullName)
+            }
+            composable(BarberDestination.Shop.route) {
+                BarberShopScreen()
+            }
+            composable(BarberDestination.CutCardQr.route) {
+                BarberCutCardQrScreen()
+            }
+        }
+    }
+}
+
+/**
+ * Isolated Admin Dashboard shell (`role == system_admin`):
+ * Dedicated tabs (`Shops`, `Styles`, `Reports`, `Metrics`) with zero overlap with `barber_owner`.
+ */
+@Composable
+private fun AdminDashboardShell(
+    profile: UserProfile,
+    isSigningOut: Boolean,
+    onSignOut: () -> Unit,
+    modifier: Modifier = Modifier,
+    navController: NavHostController = rememberNavController()
+) {
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentDestination = navBackStackEntry?.destination
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            AccountSessionBar(
+                profile = profile,
+                isSigningOut = isSigningOut,
+                onSignOut = onSignOut
+            )
+        },
+        bottomBar = {
+            MonochromeBottomBar(
+                items = AdminDestination.entries,
+                labelOf = { it.label },
+                iconOf = { it.icon },
+                isSelected = { destination ->
+                    currentDestination?.hierarchy?.any { it.route == destination.route } == true
+                },
+                onSelect = { destination ->
+                    if (navController.currentDestination?.route == destination.route) return@MonochromeBottomBar
+                    navController.navigate(destination.route) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = AdminDestination.Shops.route,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            composable(AdminDestination.Shops.route) {
+                AdminShopsScreen()
+            }
+            composable(AdminDestination.Styles.route) {
+                AdminStylesScreen()
+            }
+            composable(AdminDestination.Reports.route) {
+                AdminReportsScreen()
+            }
+            composable(AdminDestination.Metrics.route) {
+                AdminMetricsScreen()
             }
         }
     }
 }
 
 @Composable
-private fun GupitBottomBar(
-    isSelected: (GupitDestination) -> Boolean,
-    onSelect: (GupitDestination) -> Unit
+private fun <T> MonochromeBottomBar(
+    items: List<T>,
+    labelOf: (T) -> String,
+    iconOf: (T) -> ImageVector,
+    isSelected: (T) -> Boolean,
+    onSelect: (T) -> Unit
 ) {
     Column {
         HorizontalDivider(thickness = 1.dp, color = GupitBorder)
@@ -541,21 +1113,23 @@ private fun GupitBottomBar(
             containerColor = GupitSurface,
             tonalElevation = 0.dp
         ) {
-            GupitDestination.entries.forEach { destination ->
-                val selected = isSelected(destination)
+            items.forEach { item ->
+                val selected = isSelected(item)
+                val label = labelOf(item)
                 NavigationBarItem(
                     selected = selected,
-                    onClick = { onSelect(destination) },
+                    onClick = { onSelect(item) },
                     icon = {
                         Icon(
-                            imageVector = destination.icon,
-                            contentDescription = destination.label
+                            imageVector = iconOf(item),
+                            contentDescription = label
                         )
                     },
                     label = {
                         Text(
-                            text = destination.label,
-                            style = MaterialTheme.typography.labelMedium
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
                         )
                     },
                     colors = NavigationBarItemDefaults.colors(

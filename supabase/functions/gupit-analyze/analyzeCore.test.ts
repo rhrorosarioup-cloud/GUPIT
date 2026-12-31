@@ -12,16 +12,21 @@ import {
   buildCandidateTiers,
   buildVisionExtractPayload,
   collectCatalogCandidates,
+  DAILY_FULL_SCAN_LIMIT,
   executeAnalyzePipeline,
   extractVisionTraits,
+  getManilaDayWindow,
+  handleAnalyzeRequest,
   HttpError,
   MAX_BARBER_NOTES_CHARS,
   MAX_WHY_IT_FITS_CHARS,
   parseAnalyzeRequest,
   rankCandidatesDeterministically,
   VISION_SYSTEM_RULES,
+  type AnalyzeHttpDeps,
   type CandidateTierFilter,
   type HairstyleRow,
+  type UsageRequestType,
 } from "./analyzeCore.ts";
 
 const TEST_API_KEY = "AIzaSyTEST_ANALYZE_CORE_KEY";
@@ -866,5 +871,529 @@ describe("soft preference filter cascade (collectCatalogCandidates)", () => {
       { faceShape: "square" },
       {},
     ]);
+  });
+});
+
+describe("getManilaDayWindow (Asia/Manila UTC+8 boundaries)", () => {
+  it("keeps the same Manila calendar date just before Manila midnight (15:59:59Z)", () => {
+    const window = getManilaDayWindow(new Date("2026-12-31T15:59:59.999Z"));
+    assert.deepEqual(window, {
+      dayStartIso: "2026-12-31T00:00:00+08:00",
+      resetsAtIso: "2027-01-01T00:00:00+08:00",
+    });
+  });
+
+  it("advances to the next Manila calendar date exactly at Manila midnight (16:00:00Z)", () => {
+    const window = getManilaDayWindow(new Date("2026-12-31T16:00:00.000Z"));
+    assert.deepEqual(window, {
+      dayStartIso: "2027-01-01T00:00:00+08:00",
+      resetsAtIso: "2027-01-02T00:00:00+08:00",
+    });
+  });
+
+  it("handles leap day transitions accurately in UTC+8", () => {
+    const window = getManilaDayWindow(new Date("2024-02-28T16:00:00.000Z"));
+    assert.deepEqual(window, {
+      dayStartIso: "2024-02-29T00:00:00+08:00",
+      resetsAtIso: "2024-03-01T00:00:00+08:00",
+    });
+  });
+});
+
+describe("handleAnalyzeRequest auth, email verification, and daily quota lifecycle", () => {
+  function buildPostRequest(
+    body: Record<string, unknown>,
+    authHeader?: string,
+  ): Request {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (authHeader !== undefined) {
+      headers["Authorization"] = authHeader;
+    }
+    return new Request("https://example.supabase.co/functions/v1/gupit-analyze", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  function makeBaseDeps(overrides: Partial<AnalyzeHttpDeps> = {}): AnalyzeHttpDeps {
+    return {
+      corsHeaders: { "Access-Control-Allow-Origin": "*" },
+      authenticateUser: async (token: string) => {
+        if (token !== "valid-token") {
+          throw new HttpError(401, "UNAUTHORIZED", "Invalid or expired authentication token.");
+        }
+        return {
+          user: {
+            id: "user-123",
+            emailConfirmedAt: "2026-12-30T10:00:00Z",
+          },
+          queryCandidates: async () => SAMPLE_CANDIDATES,
+        };
+      },
+      reserveFullScan: async () => ({ allowed: true, logId: "log-default", usedToday: 1 }),
+      releaseFullScan: async () => {},
+      countFullScansInWindow: async () => 0,
+      recordUsageLog: async () => {},
+      getGeminiClient: () => {
+        throw new Error("getGeminiClient should be stubbed in tests that call Gemini");
+      },
+      now: () => new Date("2026-12-31T16:30:00Z"), // 2027-01-01 00:30+08:00
+      logger: SILENT_LOGGER,
+      ...overrides,
+    };
+  }
+
+  it("returns 401 UNAUTHORIZED when Bearer token is missing or invalid", async () => {
+    const missingTokenRes = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64 }),
+      makeBaseDeps(),
+    );
+    assert.equal(missingTokenRes.status, 401);
+    const missingBody = await missingTokenRes.json();
+    assert.equal(missingBody.error.code, "UNAUTHORIZED");
+
+    const invalidTokenRes = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64 }, "Bearer bad-token"),
+      makeBaseDeps(),
+    );
+    assert.equal(invalidTokenRes.status, 401);
+    const invalidBody = await invalidTokenRes.json();
+    assert.equal(invalidBody.error.code, "UNAUTHORIZED");
+  });
+
+  it("returns 403 EMAIL_NOT_VERIFIED when user email_confirmed_at is null or empty", async () => {
+    let geminiCalled = false;
+    const resNull = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64 }, "Bearer unverified"),
+      makeBaseDeps({
+        authenticateUser: async () => ({
+          user: { id: "user-unverified", emailConfirmedAt: null },
+          queryCandidates: async () => SAMPLE_CANDIDATES,
+        }),
+        getGeminiClient: () => {
+          geminiCalled = true;
+          throw new Error("Should not reach Gemini");
+        },
+      }),
+    );
+
+    assert.equal(resNull.status, 403);
+    assert.equal(geminiCalled, false);
+    const bodyNull = await resNull.json();
+    assert.equal(bodyNull.error.code, "EMAIL_NOT_VERIFIED");
+
+    const resEmpty = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64 }, "Bearer unverified"),
+      makeBaseDeps({
+        authenticateUser: async () => ({
+          user: { id: "user-unverified", emailConfirmedAt: "   " },
+          queryCandidates: async () => SAMPLE_CANDIDATES,
+        }),
+      }),
+    );
+    assert.equal(resEmpty.status, 403);
+    const bodyEmpty = await resEmpty.json();
+    assert.equal(bodyEmpty.error.code, "EMAIL_NOT_VERIFIED");
+  });
+
+  it("returns 429 DAILY_LIMIT_REACHED exact JSON payload when used_today >= 5 on full scan without calling Gemini", async () => {
+    let geminiCalled = false;
+    let catalogCalled = false;
+    let releaseCalled = false;
+    let capturedArgs: {
+      userId: string;
+      dayStartIso: string;
+      resetsAtIso: string;
+      dailyLimit: number;
+    } | null = null;
+
+    const res = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+      makeBaseDeps({
+        authenticateUser: async () => ({
+          user: { id: "user-123", emailConfirmedAt: "2026-12-30T10:00:00Z" },
+          queryCandidates: async () => {
+            catalogCalled = true;
+            return SAMPLE_CANDIDATES;
+          },
+        }),
+        reserveFullScan: async (userId, dayStartIso, resetsAtIso, dailyLimit) => {
+          capturedArgs = { userId, dayStartIso, resetsAtIso, dailyLimit };
+          return { allowed: false, logId: null, usedToday: DAILY_FULL_SCAN_LIMIT };
+        },
+        releaseFullScan: async () => {
+          releaseCalled = true;
+        },
+        getGeminiClient: () => {
+          geminiCalled = true;
+          throw new Error("Gemini must not be called when quota is exhausted");
+        },
+      }),
+    );
+
+    assert.equal(res.status, 429);
+    assert.equal(geminiCalled, false);
+    assert.equal(catalogCalled, false);
+    assert.equal(releaseCalled, false);
+    assert.deepEqual(capturedArgs, {
+      userId: "user-123",
+      dayStartIso: "2027-01-01T00:00:00+08:00",
+      resetsAtIso: "2027-01-02T00:00:00+08:00",
+      dailyLimit: 5,
+    });
+
+    const payload = await res.json();
+    assert.deepEqual(payload, {
+      error: "DAILY_LIMIT_REACHED",
+      message: "You have reached your daily limit of 5 AI style scans.",
+      quota: {
+        daily_limit: 5,
+        used_today: 5,
+        remaining: 0,
+        resets_at: "2027-01-02T00:00:00+08:00",
+      },
+    });
+  });
+
+  it("reserves full_scan atomically and returns updated quota in 200 OK response on successful photo scan", async () => {
+    const reservedCalls: Array<{
+      userId: string;
+      dayStartIso: string;
+      resetsAtIso: string;
+      dailyLimit: number;
+    }> = [];
+    const releasedLogIds: string[] = [];
+    let geminiCallCount = 0;
+
+    const geminiClient = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async () => {
+        geminiCallCount += 1;
+        if (geminiCallCount === 1) {
+          return makeGeminiSuccessResponse({
+            faceDetected: true,
+            faceShape: "oval",
+            hairType: "straight",
+            hairDensity: "medium",
+            foreheadHeight: "average",
+            confidence: 0.92,
+          });
+        }
+        return makeGeminiSuccessResponse({
+          recommendations: [
+            {
+              hairstyleId: "textured-crop",
+              matchScore: 95,
+              whyItFits: "Cleanly suits oval proportions.",
+              barberNotes: "Ask for a #1.5 mid taper fade.",
+            },
+          ],
+        });
+      },
+    });
+
+    const res = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+      makeBaseDeps({
+        reserveFullScan: async (userId, dayStartIso, resetsAtIso, dailyLimit) => {
+          reservedCalls.push({ userId, dayStartIso, resetsAtIso, dailyLimit });
+          return { allowed: true, logId: "log-3", usedToday: 3 };
+        },
+        releaseFullScan: async (logId) => {
+          releasedLogIds.push(logId);
+        },
+        getGeminiClient: () => geminiClient,
+      }),
+    );
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(reservedCalls, [
+      {
+        userId: "user-123",
+        dayStartIso: "2027-01-01T00:00:00+08:00",
+        resetsAtIso: "2027-01-02T00:00:00+08:00",
+        dailyLimit: 5,
+      },
+    ]);
+    assert.equal(releasedLogIds.length, 0);
+
+    const payload = await res.json();
+    assert.equal(payload.analysis.faceShape, "oval");
+    assert.equal(payload.recommendations.length, 3);
+    assert.deepEqual(payload.quota, {
+      daily_limit: 5,
+      used_today: 3,
+      remaining: 2,
+      resets_at: "2027-01-02T00:00:00+08:00",
+    });
+  });
+
+  it("releases reserved full_scan logId when vision extraction fails with 422 NO_FACE_DETECTED or 503 UPSTREAM_UNAVAILABLE", async () => {
+    const releasedOn422: string[] = [];
+    const gemini422 = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async () =>
+        makeGeminiSuccessResponse({
+          faceDetected: false,
+          faceShape: "oval",
+          hairType: "straight",
+          hairDensity: "medium",
+          foreheadHeight: "average",
+          confidence: 0.1,
+        }),
+    });
+
+    const res422 = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+      makeBaseDeps({
+        reserveFullScan: async () => ({ allowed: true, logId: "log-422", usedToday: 2 }),
+        releaseFullScan: async (logId) => {
+          releasedOn422.push(logId);
+        },
+        getGeminiClient: () => gemini422,
+      }),
+    );
+
+    assert.equal(res422.status, 422);
+    assert.deepEqual(releasedOn422, ["log-422"]);
+    const body422 = await res422.json();
+    assert.equal(body422.error.code, "NO_FACE_DETECTED");
+
+    const releasedOn503: string[] = [];
+    const gemini503 = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async () =>
+        makeGeminiErrorResponse(503, "UNAVAILABLE", "Upstream overloaded."),
+    });
+
+    const res503 = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+      makeBaseDeps({
+        reserveFullScan: async () => ({ allowed: true, logId: "log-503", usedToday: 2 }),
+        releaseFullScan: async (logId) => {
+          releasedOn503.push(logId);
+        },
+        getGeminiClient: () => gemini503,
+      }),
+    );
+
+    assert.equal(res503.status, 503);
+    assert.deepEqual(releasedOn503, ["log-503"]);
+    const body503 = await res503.json();
+    assert.equal(body503.error.code, "UPSTREAM_UNAVAILABLE");
+  });
+
+  it("enforces atomic quota under concurrent full_scan requests at used_today = 4 (allows 1, rejects 1 with 429 without calling Gemini)", async () => {
+    let usedCount = 4;
+    let nextId = 1;
+    let geminiVisionCalls = 0;
+
+    const geminiClient = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const genConfig = body.generationConfig as Record<string, unknown>;
+        if (genConfig?.mediaResolution === "MEDIA_RESOLUTION_HIGH") {
+          geminiVisionCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return makeGeminiSuccessResponse({
+            faceDetected: true,
+            faceShape: "oval",
+            hairType: "straight",
+            hairDensity: "medium",
+            foreheadHeight: "average",
+            confidence: 0.9,
+          });
+        }
+        return makeGeminiSuccessResponse({
+          recommendations: [
+            {
+              hairstyleId: "textured-crop",
+              matchScore: 95,
+              whyItFits: "Cleanly suits oval proportions.",
+              barberNotes: "Ask for a #1.5 mid taper fade.",
+            },
+          ],
+        });
+      },
+    });
+
+    const sharedDeps = makeBaseDeps({
+      reserveFullScan: async (_userId, _dayStart, _resetsAt, dailyLimit) => {
+        if (usedCount >= dailyLimit) {
+          return { allowed: false, logId: null, usedToday: usedCount };
+        }
+        usedCount += 1;
+        const logId = `log-concurrent-${nextId++}`;
+        return { allowed: true, logId, usedToday: usedCount };
+      },
+      releaseFullScan: async () => {
+        usedCount = Math.max(0, usedCount - 1);
+      },
+      getGeminiClient: () => geminiClient,
+    });
+
+    const [resA, resB] = await Promise.all([
+      handleAnalyzeRequest(
+        buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+        sharedDeps,
+      ),
+      handleAnalyzeRequest(
+        buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+        sharedDeps,
+      ),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 429]);
+    assert.equal(geminiVisionCalls, 1);
+
+    const okRes = resA.status === 200 ? resA : resB;
+    const rateLimitedRes = resA.status === 429 ? resA : resB;
+
+    const okPayload = await okRes.json();
+    assert.deepEqual(okPayload.quota, {
+      daily_limit: 5,
+      used_today: 5,
+      remaining: 0,
+      resets_at: "2027-01-02T00:00:00+08:00",
+    });
+
+    const limitedPayload = await rateLimitedRes.json();
+    assert.deepEqual(limitedPayload, {
+      error: "DAILY_LIMIT_REACHED",
+      message: "You have reached your daily limit of 5 AI style scans.",
+      quota: {
+        daily_limit: 5,
+        used_today: 5,
+        remaining: 0,
+        resets_at: "2027-01-02T00:00:00+08:00",
+      },
+    });
+  });
+
+  it("aborts with 503 BEFORE calling Gemini when reserveFullScan fails", async () => {
+    let geminiCalled = false;
+    let releaseCalled = false;
+
+    const res = await handleAnalyzeRequest(
+      buildPostRequest({ imageBase64: VALID_JPEG_BASE64, mimeType: "image/jpeg" }, "Bearer valid-token"),
+      makeBaseDeps({
+        reserveFullScan: async () => {
+          throw new HttpError(503, "UPSTREAM_UNAVAILABLE", "Could not verify daily AI scan quota.", true);
+        },
+        releaseFullScan: async () => {
+          releaseCalled = true;
+        },
+        getGeminiClient: () => {
+          geminiCalled = true;
+          throw new Error("Gemini must not be called if reservation fails");
+        },
+      }),
+    );
+
+    assert.equal(res.status, 503);
+    assert.equal(geminiCalled, false);
+    assert.equal(releaseCalled, false);
+    const body = await res.json();
+    assert.equal(body.error.code, "UPSTREAM_UNAVAILABLE");
+  });
+
+  it("allows profileOverride re-rank even when used_today >= 5, logs profile_override, and warns instead of failing 503 if logging fails", async () => {
+    const loggedCalls: Array<{ userId: string; requestType: UsageRequestType }> = [];
+    const warnings: string[] = [];
+
+    const geminiClient = createGeminiClient({
+      apiKey: TEST_API_KEY,
+      logger: SILENT_LOGGER,
+      sleep: NOOP_SLEEP,
+      fetchImpl: async () =>
+        makeGeminiSuccessResponse({
+          recommendations: [
+            {
+              hairstyleId: "ivy-league",
+              matchScore: 91,
+              whyItFits: "Balanced proportions.",
+              barberNotes: "Ask for a #2 taper.",
+            },
+          ],
+        }),
+    });
+
+    const res = await handleAnalyzeRequest(
+      buildPostRequest(
+        {
+          profileOverride: {
+            face_shape: "square",
+            hair_type: "straight",
+            hair_density: "thick",
+            forehead: "average",
+          },
+          preferences: {
+            preferredLength: "short",
+            maintenance: "low",
+          },
+        },
+        "Bearer valid-token",
+      ),
+      makeBaseDeps({
+        countFullScansInWindow: async () => 5,
+        recordUsageLog: async (userId, requestType) => {
+          loggedCalls.push({ userId, requestType });
+        },
+        getGeminiClient: () => geminiClient,
+      }),
+    );
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(loggedCalls, [{ userId: "user-123", requestType: "profile_override" }]);
+
+    const payload = await res.json();
+    assert.equal(payload.analysis.confidence, 1);
+    assert.deepEqual(payload.quota, {
+      daily_limit: 5,
+      used_today: 5,
+      remaining: 0,
+      resets_at: "2027-01-02T00:00:00+08:00",
+    });
+
+    const resWarn = await handleAnalyzeRequest(
+      buildPostRequest(
+        {
+          profileOverride: {
+            face_shape: "square",
+            hair_type: "straight",
+            hair_density: "thick",
+            forehead: "average",
+          },
+        },
+        "Bearer valid-token",
+      ),
+      makeBaseDeps({
+        countFullScansInWindow: async () => 5,
+        recordUsageLog: async () => {
+          throw new Error("Transient DB write failure");
+        },
+        getGeminiClient: () => geminiClient,
+        logger: {
+          warn: (msg) => warnings.push(msg),
+          error: () => {},
+        },
+      }),
+    );
+
+    assert.equal(resWarn.status, 200);
+    assert.ok(warnings.some((w) => w.includes("profile_override")));
   });
 });

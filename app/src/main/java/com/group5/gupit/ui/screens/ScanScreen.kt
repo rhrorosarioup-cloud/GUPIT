@@ -93,6 +93,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.group5.gupit.camera.FaceDetectionAnalyzer
 import com.group5.gupit.camera.FaceDetectionStatus
+import com.group5.gupit.data.DailyScanQuota
 import com.group5.gupit.data.HairLengthPreference
 import com.group5.gupit.data.MaintenancePreference
 import com.group5.gupit.data.ScanPreferences
@@ -108,6 +109,10 @@ import com.group5.gupit.ui.theme.GupitSurfaceElevated
 import com.group5.gupit.ui.theme.GupitSurfaceVariant
 import com.group5.gupit.ui.theme.GupitWhite
 import java.io.File
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -128,6 +133,8 @@ fun ScanScreen(
     isAnalyzing: Boolean = false,
     analysisError: String? = null,
     isAnalysisErrorRetryable: Boolean = false,
+    dailyQuota: DailyScanQuota? = null,
+    isQuotaLoading: Boolean = false,
     preferences: ScanPreferences = ScanPreferences(),
     onPreferencesChange: (ScanPreferences) -> Unit = {},
     onDismissAnalysisError: () -> Unit = {},
@@ -229,25 +236,37 @@ fun ScanScreen(
     }
 
     val viewfinderShape = RoundedCornerShape(20.dp)
+    val isDailyLimitReached = dailyQuota?.isExhausted == true
     val canCapture = hasCameraPermission &&
         capturedPhoto == null &&
         faceStatus == FaceDetectionStatus.SingleFaceReady &&
         !isCapturing &&
+        !isDailyLimitReached &&
         imageCapture != null
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(start = 24.dp, top = 18.dp, end = 24.dp, bottom = 22.dp),
+            .padding(start = 24.dp, top = 16.dp, end = 24.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column {
-            Text(
-                text = "FACE SCAN",
-                style = MaterialTheme.typography.labelSmall,
-                color = GupitMutedText
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "FACE SCAN",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GupitMutedText
+                )
+                DailyQuotaPill(
+                    quota = dailyQuota,
+                    isLoading = isQuotaLoading
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (capturedPhoto != null) "Review photo" else "Center your face",
                 style = MaterialTheme.typography.headlineMedium,
@@ -306,7 +325,7 @@ fun ScanScreen(
                             AnalysisLoadingOverlay(
                                 modifier = Modifier.fillMaxSize()
                             )
-                        } else if (analysisError != null) {
+                        } else if (analysisError != null && !isDailyLimitReached) {
                             AnalysisErrorCard(
                                 message = analysisError,
                                 isRetryable = isAnalysisErrorRetryable,
@@ -383,25 +402,33 @@ fun ScanScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        if (dailyQuota != null && dailyQuota.isExhausted) {
+            DailyLimitReachedCard(quota = dailyQuota)
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
         val activePhoto = capturedPhoto
-        if (activePhoto == null) {
+        if (activePhoto == null && !isDailyLimitReached) {
             PreScanPreferencesCard(
                 preferences = preferences,
                 onPreferencesChange = onPreferencesChange
             )
             Spacer(modifier = Modifier.height(14.dp))
-        } else if (preferences.hasActiveFilters) {
+        } else if (activePhoto != null && preferences.hasActiveFilters) {
             ActivePreferencesSummaryBar(preferences = preferences)
             Spacer(modifier = Modifier.height(12.dp))
         }
 
         if (activePhoto != null) {
             val primaryLabel = when {
+                isDailyLimitReached -> "Limit Reached"
                 isAnalyzing -> "Analyzing..."
                 analysisError != null && isAnalysisErrorRetryable -> "Retry"
                 else -> "Use Photo"
             }
-            val primaryEnabled = !isAnalyzing && (analysisError == null || isAnalysisErrorRetryable)
+            val primaryEnabled = !isAnalyzing &&
+                !isDailyLimitReached &&
+                (analysisError == null || isAnalysisErrorRetryable)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -526,7 +553,11 @@ fun ScanScreen(
                 )
             ) {
                 Text(
-                    text = if (isCapturing) "Capturing..." else "Capture",
+                    text = when {
+                        isDailyLimitReached -> "Daily Limit Reached"
+                        isCapturing -> "Capturing..."
+                        else -> "Capture"
+                    },
                     style = MaterialTheme.typography.labelLarge
                 )
             }
@@ -1157,10 +1188,102 @@ private fun Context.openAppSettings() {
     startActivity(intent)
 }
 
+@Composable
+private fun DailyQuotaPill(
+    quota: DailyScanQuota?,
+    isLoading: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val isExhausted = quota?.isExhausted == true
+    val text = when {
+        quota != null -> "${quota.remaining} / ${quota.dailyLimit} scans left today"
+        isLoading -> "Checking quota..."
+        else -> "${DailyScanQuota.DEFAULT_DAILY_LIMIT} / ${DailyScanQuota.DEFAULT_DAILY_LIMIT} scans left today"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = if (isExhausted) GupitSurfaceVariant else GupitSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isExhausted) GupitSoftWhite.copy(alpha = 0.35f) else GupitBorder
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (isExhausted) GupitMutedText else GupitWhite)
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isExhausted) GupitMutedText else GupitSoftWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun DailyLimitReachedCard(
+    quota: DailyScanQuota,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = GupitSurface,
+        border = BorderStroke(1.dp, GupitSoftWhite.copy(alpha = 0.32f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "DAILY SCAN LIMIT REACHED",
+                style = MaterialTheme.typography.labelSmall,
+                color = GupitWhite
+            )
+            Text(
+                text = "You've used all ${quota.dailyLimit} AI style scans for today. Your quota resets ${formatQuotaResetCopy(quota.resetsAt)}.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = GupitSoftWhite
+            )
+        }
+    }
+}
+
+private fun formatQuotaResetCopy(resetsAtIso: String): String {
+    if (resetsAtIso.isBlank()) return "at 12:00 AM PHT (Asia/Manila)"
+    return runCatching {
+        val manilaTime = OffsetDateTime.parse(resetsAtIso)
+            .atZoneSameInstant(ZoneId.of("Asia/Manila"))
+        val formatter = DateTimeFormatter.ofPattern("h:mm a 'PHT ('MMM d')'", Locale.US)
+        "at ${manilaTime.format(formatter)}"
+    }.getOrDefault("at 12:00 AM PHT (Asia/Manila)")
+}
+
 @Preview(showBackground = true, backgroundColor = 0xFF0A0A0A)
 @Composable
 private fun ScanScreenPreview() {
     GUPITTheme {
-        ScanScreen()
+        ScanScreen(
+            dailyQuota = DailyScanQuota(
+                dailyLimit = 5,
+                usedToday = 2,
+                remaining = 3,
+                resetsAt = "2027-01-02T00:00:00+08:00"
+            )
+        )
     }
 }

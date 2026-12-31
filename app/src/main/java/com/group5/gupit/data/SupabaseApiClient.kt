@@ -9,6 +9,9 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,8 +35,225 @@ class SupabaseApiClient(
     private val apiKey: String = publishableKey.trim()
     private val sessionMutex = Mutex()
 
+    fun hasPersistedSession(): Boolean = sessionStore.load() != null
+
     /**
-     * Ensures a non-expired anonymous Supabase session exists, refreshing or signing up as needed.
+     * Registers a new email/password user with `full_name` and `role` (`customer` or `barber_owner`).
+     * Never permits `system_admin` sign-up.
+     */
+    suspend fun signUp(
+        fullName: String,
+        email: String,
+        password: String,
+        role: SignUpRole
+    ): SignUpResult = withContext(Dispatchers.IO) {
+        requireConfig()
+        val trimmedName = fullName.trim().take(MAX_FULL_NAME_LENGTH)
+        val normalizedEmail = email.trim().lowercase(Locale.US)
+
+        val payload = JSONObject().apply {
+            put("email", normalizedEmail)
+            put("password", password)
+            put(
+                "data",
+                JSONObject().apply {
+                    put("full_name", trimmedName)
+                    put("role", role.apiValue)
+                }
+            )
+        }.toString()
+
+        val response = executeHttp(
+            method = "POST",
+            urlString = "$baseUrl/auth/v1/signup",
+            headers = authEndpointHeaders(),
+            body = payload,
+            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+        )
+        if (response.statusCode !in 200..299) {
+            throw mapAuthError(response.statusCode, response.body, isSignUp = true)
+        }
+
+        parseSignUpResult(response.body, normalizedEmail)
+    }
+
+    /**
+     * Resends the signup verification email via Supabase Auth.
+     */
+    suspend fun resendVerificationEmail(email: String): Unit = withContext(Dispatchers.IO) {
+        requireConfig()
+        val normalizedEmail = email.trim().lowercase(Locale.US)
+        val payload = JSONObject().apply {
+            put("type", "signup")
+            put("email", normalizedEmail)
+        }.toString()
+
+        val response = executeHttp(
+            method = "POST",
+            urlString = "$baseUrl/auth/v1/resend",
+            headers = authEndpointHeaders(),
+            body = payload,
+            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+        )
+        if (response.statusCode !in 200..299) {
+            throw mapAuthError(response.statusCode, response.body, isResend = true)
+        }
+    }
+
+    /**
+     * Signs in with email and password, requires a verified email, persists the session,
+     * and fetches the user's `public.profiles` record.
+     */
+    suspend fun signIn(
+        email: String,
+        password: String
+    ): UserProfile = withContext(Dispatchers.IO) {
+        requireConfig()
+        val normalizedEmail = email.trim().lowercase(Locale.US)
+        val payload = JSONObject().apply {
+            put("email", normalizedEmail)
+            put("password", password)
+        }.toString()
+
+        val response = executeHttp(
+            method = "POST",
+            urlString = "$baseUrl/auth/v1/token?grant_type=password",
+            headers = authEndpointHeaders(),
+            body = payload,
+            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+        )
+        if (response.statusCode !in 200..299) {
+            throw mapAuthError(response.statusCode, response.body, isSignIn = true)
+        }
+
+        val parsed = parseVerifiedAuthSession(response.body)
+        if (!parsed.isEmailConfirmed) {
+            sessionStore.clear()
+            throw GupitApiException(
+                kind = GupitErrorKind.EMAIL_NOT_VERIFIED,
+                userMessage = "Your email is not verified yet. Open the confirmation link in your inbox before signing in.",
+                retryable = false,
+                httpStatus = 403,
+                errorCode = "email_not_confirmed"
+            )
+        }
+
+        sessionMutex.withLock {
+            sessionStore.save(parsed.session)
+        }
+
+        try {
+            fetchProfileForSession(parsed.session)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GupitApiException) {
+            if (e.kind != GupitErrorKind.OFFLINE) {
+                sessionMutex.withLock { sessionStore.clear() }
+            }
+            throw e
+        } catch (e: Exception) {
+            sessionMutex.withLock { sessionStore.clear() }
+            throw e
+        }
+    }
+
+    /**
+     * Restores a persisted verified session on app launch and fetches `public.profiles`.
+     * Returns `null` if no valid verified session exists (clearing any stale/anonymous session).
+     */
+    suspend fun restoreAuthenticatedProfile(): UserProfile? = withContext(Dispatchers.IO) {
+        if (sessionStore.load() == null) return@withContext null
+        requireConfig()
+
+        val session = try {
+            ensureValidSession(forceRefresh = false)
+        } catch (e: GupitApiException) {
+            if (e.kind == GupitErrorKind.UNAUTHORIZED) {
+                sessionMutex.withLock { sessionStore.clear() }
+                return@withContext null
+            }
+            throw e
+        }
+
+        val verifiedUser = try {
+            executeAuthenticatedWithRetry { activeSession ->
+                fetchAuthUser(activeSession)
+            }
+        } catch (e: GupitApiException) {
+            if (e.kind == GupitErrorKind.UNAUTHORIZED || e.kind == GupitErrorKind.EMAIL_NOT_VERIFIED) {
+                sessionMutex.withLock { sessionStore.clear() }
+                return@withContext null
+            }
+            throw e
+        }
+
+        if (!verifiedUser.isEmailConfirmed || verifiedUser.email.isBlank()) {
+            sessionMutex.withLock { sessionStore.clear() }
+            return@withContext null
+        }
+
+        if (session.email != verifiedUser.email) {
+            sessionMutex.withLock {
+                sessionStore.load()?.let { current ->
+                    sessionStore.save(current.copy(email = verifiedUser.email))
+                }
+            }
+        }
+
+        try {
+            executeAuthenticatedWithRetry { activeSession ->
+                fetchProfileForSession(activeSession)
+            }
+        } catch (e: GupitApiException) {
+            if (e.kind == GupitErrorKind.UNAUTHORIZED) {
+                sessionMutex.withLock { sessionStore.clear() }
+                return@withContext null
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Fetches the currently authenticated user's profile from `public.profiles`.
+     */
+    suspend fun fetchProfile(): UserProfile = withContext(Dispatchers.IO) {
+        requireConfig()
+        executeAuthenticatedWithRetry { session ->
+            fetchProfileForSession(session)
+        }
+    }
+
+    /**
+     * Revokes the current session remotely (best-effort) and always clears local credentials.
+     */
+    suspend fun signOut(): Unit = withContext(Dispatchers.IO) {
+        val current = sessionMutex.withLock { sessionStore.load() }
+        try {
+            if (current != null && baseUrl.startsWith("https://", ignoreCase = true) && apiKey.isNotBlank()) {
+                runCatching {
+                    executeHttp(
+                        method = "POST",
+                        urlString = "$baseUrl/auth/v1/logout",
+                        headers = authenticatedHeaders(current, includeJsonContentType = false),
+                        body = null,
+                        connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+                        readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+                    )
+                }
+            }
+        } finally {
+            sessionMutex.withLock {
+                sessionStore.clear()
+            }
+        }
+    }
+
+    /**
+     * Ensures a non-expired authenticated Supabase session exists, refreshing if needed.
+     * Never falls back to anonymous sign-in.
      */
     suspend fun ensureValidSession(forceRefresh: Boolean = false): SupabaseSession =
         withContext(Dispatchers.IO) {
@@ -41,32 +261,97 @@ class SupabaseApiClient(
                 requireConfig()
 
                 val existing = sessionStore.load()
-                if (!forceRefresh && existing != null && !sessionStore.isExpired(existing)) {
+                    ?: throw GupitApiException(
+                        kind = GupitErrorKind.UNAUTHORIZED,
+                        userMessage = "Your session has ended. Please sign in again.",
+                        retryable = false,
+                        httpStatus = 401,
+                        errorCode = "UNAUTHORIZED"
+                    )
+
+                if (!forceRefresh && !sessionStore.isExpired(existing)) {
                     return@withLock existing
                 }
 
-                if (existing != null && existing.refreshToken.isNotBlank()) {
-                    try {
-                        val refreshed = refreshSession(existing.refreshToken)
-                        sessionStore.save(refreshed)
-                        return@withLock refreshed
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: GupitApiException) {
-                        if (e.kind == GupitErrorKind.OFFLINE) {
-                            throw e
-                        }
-                        sessionStore.clear()
-                    }
-                } else if (existing != null) {
+                if (existing.refreshToken.isBlank()) {
                     sessionStore.clear()
+                    throw GupitApiException(
+                        kind = GupitErrorKind.UNAUTHORIZED,
+                        userMessage = "Your session expired. Please sign in again.",
+                        retryable = false,
+                        httpStatus = 401,
+                        errorCode = "UNAUTHORIZED"
+                    )
                 }
 
-                val created = signInAnonymously()
-                sessionStore.save(created)
-                created
+                try {
+                    val refreshed = refreshSession(existing.refreshToken)
+                    val withEmail = if (refreshed.email.isBlank() && existing.email.isNotBlank()) {
+                        refreshed.copy(email = existing.email)
+                    } else {
+                        refreshed
+                    }
+                    sessionStore.save(withEmail)
+                    return@withLock withEmail
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: GupitApiException) {
+                    if (e.kind == GupitErrorKind.OFFLINE || e.kind == GupitErrorKind.SERVICE_UNAVAILABLE) {
+                        throw e
+                    }
+                    sessionStore.clear()
+                    throw GupitApiException(
+                        kind = GupitErrorKind.UNAUTHORIZED,
+                        userMessage = "Your session expired. Please sign in again.",
+                        retryable = false,
+                        httpStatus = e.httpStatus ?: 401,
+                        errorCode = e.errorCode ?: "UNAUTHORIZED",
+                        cause = e
+                    )
+                }
             }
         }
+
+    /**
+     * Queries today's Asia/Manila `full_scan` count from `public.ai_usage_logs` for the signed-in user.
+     */
+    suspend fun fetchTodayScanQuota(): DailyScanQuota = withContext(Dispatchers.IO) {
+        requireConfig()
+        val manilaWindow = currentManilaDayWindow()
+        val encodedStart = URLEncoder.encode(manilaWindow.dayStartIso, StandardCharsets.UTF_8.name())
+        val encodedReset = URLEncoder.encode(manilaWindow.resetsAtIso, StandardCharsets.UTF_8.name())
+
+        executeAuthenticatedWithRetry { session ->
+            val encodedUserId = URLEncoder.encode(session.userId, StandardCharsets.UTF_8.name())
+            val endpoint = "$baseUrl/rest/v1/ai_usage_logs" +
+                "?select=id" +
+                "&user_id=eq.$encodedUserId" +
+                "&request_type=eq.full_scan" +
+                "&created_at=gte.$encodedStart" +
+                "&created_at=lt.$encodedReset"
+
+            val response = executeHttp(
+                method = "GET",
+                urlString = endpoint,
+                headers = authenticatedHeaders(session, includeJsonContentType = false),
+                body = null,
+                connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+            )
+            if (response.statusCode !in 200..299) {
+                throw mapPostgrestError(response.statusCode, response.body)
+            }
+
+            val usedToday = parseUsageLogCount(response.body)
+            val limit = DailyScanQuota.DEFAULT_DAILY_LIMIT
+            DailyScanQuota(
+                dailyLimit = limit,
+                usedToday = usedToday,
+                remaining = (limit - usedToday).coerceAtLeast(0),
+                resetsAt = manilaWindow.resetsAtIso
+            )
+        }
+    }
 
     /**
      * Sends a Base64-encoded portrait image and optional preference filters to
@@ -139,16 +424,19 @@ class SupabaseApiClient(
     }
 
     /**
-     * Fetches the authenticated user's saved hairstyles ordered newest first.
+     * Fetches the authenticated user's saved hairstyles scoped to `auth.uid()`, ordered newest first.
      */
     suspend fun fetchSavedHairstyles(): List<SavedHairstyle> = withContext(Dispatchers.IO) {
         requireConfig()
-        val endpoint = "$baseUrl/rest/v1/saved_hairstyles" +
-            "?select=id,user_id,hairstyle_id,barber_notes,created_at," +
-            "hairstyles(id,name,local_alias,barber_script_tl,length,maintenance,description,styling_tips,image_url)" +
-            "&order=created_at.desc"
 
         executeAuthenticatedWithRetry { session ->
+            val encodedUserId = URLEncoder.encode(session.userId, StandardCharsets.UTF_8.name())
+            val endpoint = "$baseUrl/rest/v1/saved_hairstyles" +
+                "?select=id,user_id,hairstyle_id,barber_notes,created_at," +
+                "hairstyles(id,name,local_alias,barber_script_tl,length,maintenance,description,styling_tips,image_url)" +
+                "&user_id=eq.$encodedUserId" +
+                "&order=created_at.desc"
+
             val response = executeHttp(
                 method = "GET",
                 urlString = endpoint,
@@ -165,7 +453,7 @@ class SupabaseApiClient(
     }
 
     /**
-     * Bookmarks a recommended hairstyle for the current anonymous user.
+     * Bookmarks a recommended hairstyle for the signed-in user (`auth.uid()`).
      */
     suspend fun saveHairstyle(
         hairstyleId: String,
@@ -200,7 +488,7 @@ class SupabaseApiClient(
     }
 
     /**
-     * Deletes a saved hairstyle row owned by the current user.
+     * Deletes a saved hairstyle row owned by the signed-in user.
      */
     suspend fun deleteSavedHairstyle(savedRowId: String): Unit = withContext(Dispatchers.IO) {
         requireConfig()
@@ -238,6 +526,97 @@ class SupabaseApiClient(
         }
     }
 
+    private data class AuthUserInfo(
+        val id: String,
+        val email: String,
+        val isEmailConfirmed: Boolean
+    )
+
+    private data class ParsedAuthSession(
+        val session: SupabaseSession,
+        val isEmailConfirmed: Boolean
+    )
+
+    private data class ManilaDayWindow(
+        val dayStartIso: String,
+        val resetsAtIso: String
+    )
+
+    private fun currentManilaDayWindow(): ManilaDayWindow {
+        val manilaZone = ZoneId.of("Asia/Manila")
+        val nowManila = ZonedDateTime.now(manilaZone)
+        val dayStart = nowManila.toLocalDate().atStartOfDay(manilaZone)
+        val nextMidnight = dayStart.plusDays(1)
+        return ManilaDayWindow(
+            dayStartIso = dayStart.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            resetsAtIso = nextMidnight.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+        )
+    }
+
+    private fun fetchAuthUser(session: SupabaseSession): AuthUserInfo {
+        val response = executeHttp(
+            method = "GET",
+            urlString = "$baseUrl/auth/v1/user",
+            headers = authenticatedHeaders(session, includeJsonContentType = false),
+            body = null,
+            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+        )
+        if (response.statusCode !in 200..299) {
+            throw mapAuthError(response.statusCode, response.body)
+        }
+        return try {
+            val userObj = JSONObject(response.body)
+            val id = userObj.optNonNullString("id").trim()
+            val email = userObj.optNonNullString("email").trim()
+            val confirmedAt = userObj.optNullableString("email_confirmed_at")
+                ?: userObj.optNullableString("confirmed_at")
+            if (id.isBlank()) {
+                throw GupitApiException(
+                    kind = GupitErrorKind.UNAUTHORIZED,
+                    userMessage = "Your session is no longer valid. Please sign in again.",
+                    retryable = false,
+                    httpStatus = 401
+                )
+            }
+            AuthUserInfo(
+                id = id,
+                email = email,
+                isEmailConfirmed = !confirmedAt.isNullOrBlank()
+            )
+        } catch (e: GupitApiException) {
+            throw e
+        } catch (e: JSONException) {
+            throw GupitApiException(
+                kind = GupitErrorKind.SERVICE_UNAVAILABLE,
+                userMessage = "Authentication service returned an unexpected response.",
+                retryable = true,
+                cause = e
+            )
+        }
+    }
+
+    private fun fetchProfileForSession(session: SupabaseSession): UserProfile {
+        val encodedUserId = URLEncoder.encode(session.userId, StandardCharsets.UTF_8.name())
+        val endpoint = "$baseUrl/rest/v1/profiles" +
+            "?id=eq.$encodedUserId" +
+            "&select=id,email,full_name,role,created_at,updated_at"
+
+        val response = executeHttp(
+            method = "GET",
+            urlString = endpoint,
+            headers = authenticatedHeaders(session, includeJsonContentType = false),
+            body = null,
+            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
+        )
+        if (response.statusCode !in 200..299) {
+            throw mapPostgrestError(response.statusCode, response.body)
+        }
+
+        return parseUserProfile(response.body, fallbackEmail = session.email)
+    }
+
     private fun refreshSession(refreshToken: String): SupabaseSession {
         val payload = JSONObject().apply {
             put("refresh_token", refreshToken)
@@ -254,22 +633,7 @@ class SupabaseApiClient(
         if (response.statusCode !in 200..299) {
             throw mapAuthError(response.statusCode, response.body)
         }
-        return parseAuthSession(response.body)
-    }
-
-    private fun signInAnonymously(): SupabaseSession {
-        val response = executeHttp(
-            method = "POST",
-            urlString = "$baseUrl/auth/v1/signup",
-            headers = authEndpointHeaders(),
-            body = "{}",
-            connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
-            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS
-        )
-        if (response.statusCode !in 200..299) {
-            throw mapAuthError(response.statusCode, response.body)
-        }
-        return parseAuthSession(response.body)
+        return parseVerifiedAuthSession(response.body).session
     }
 
     private fun authEndpointHeaders(): Map<String, String> = mapOf(
@@ -373,7 +737,43 @@ class SupabaseApiClient(
         }
     }
 
-    private fun parseAuthSession(body: String): SupabaseSession {
+    private fun parseSignUpResult(body: String, fallbackEmail: String): SignUpResult {
+        return try {
+            val root = JSONObject(body)
+            val sessionObj = root.optJSONObject("session") ?: root
+            val userObj = root.optJSONObject("user") ?: sessionObj.optJSONObject("user") ?: root
+
+            // When email confirmations are enabled, Supabase returns a 200 response with empty
+            // identities for an email that is already registered.
+            val identities = userObj.optJSONArray("identities")
+            if (identities != null && identities.length() == 0) {
+                throw GupitApiException(
+                    kind = GupitErrorKind.USER_ALREADY_EXISTS,
+                    userMessage = "An account with this email already exists. Try signing in instead.",
+                    retryable = false,
+                    errorCode = "user_already_exists"
+                )
+            }
+
+            val resolvedEmail = userObj.optNonNullString("email").trim().ifBlank { fallbackEmail }
+            val accessToken = sessionObj.optNonNullString("access_token").trim()
+            val confirmedAt = userObj.optNullableString("email_confirmed_at")
+                ?: userObj.optNullableString("confirmed_at")
+
+            if (accessToken.isNotBlank() && !confirmedAt.isNullOrBlank()) {
+                val parsed = parseVerifiedAuthSession(body)
+                SignUpResult.VerifiedSession(parsed.session)
+            } else {
+                SignUpResult.NeedsEmailVerification(email = resolvedEmail)
+            }
+        } catch (e: GupitApiException) {
+            throw e
+        } catch (_: JSONException) {
+            SignUpResult.NeedsEmailVerification(email = fallbackEmail)
+        }
+    }
+
+    private fun parseVerifiedAuthSession(body: String): ParsedAuthSession {
         return try {
             val root = JSONObject(body)
             val sessionObj = root.optJSONObject("session") ?: root
@@ -381,6 +781,9 @@ class SupabaseApiClient(
             val refreshToken = sessionObj.optNonNullString("refresh_token").trim()
             val userObj = root.optJSONObject("user") ?: sessionObj.optJSONObject("user")
             val userId = userObj?.optNonNullString("id")?.trim().orEmpty()
+            val email = userObj?.optNonNullString("email")?.trim().orEmpty()
+            val confirmedAt = userObj?.optNullableString("email_confirmed_at")
+                ?: userObj?.optNullableString("confirmed_at")
 
             val expiresAt = sessionObj.optLong("expires_at", 0L).let { raw ->
                 if (raw > 0L) {
@@ -399,11 +802,15 @@ class SupabaseApiClient(
                 )
             }
 
-            SupabaseSession(
-                accessToken = accessToken,
-                refreshToken = refreshToken,
-                userId = userId,
-                expiresAtEpochSec = expiresAt
+            ParsedAuthSession(
+                session = SupabaseSession(
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    userId = userId,
+                    email = email,
+                    expiresAtEpochSec = expiresAt
+                ),
+                isEmailConfirmed = !confirmedAt.isNullOrBlank()
             )
         } catch (e: GupitApiException) {
             throw e
@@ -414,6 +821,89 @@ class SupabaseApiClient(
                 retryable = true
             )
         }
+    }
+
+    private fun parseUserProfile(body: String, fallbackEmail: String): UserProfile {
+        return try {
+            val parsed = JSONTokener(body).nextValue()
+            val obj = when (parsed) {
+                is JSONArray -> parsed.optJSONObject(0)
+                is JSONObject -> parsed
+                else -> null
+            } ?: throw GupitApiException(
+                kind = GupitErrorKind.PROFILE_NOT_FOUND,
+                userMessage = "Your account profile could not be loaded. Please sign in again.",
+                retryable = true
+            )
+
+            val id = obj.optNonNullString("id").trim()
+            val email = obj.optNonNullString("email").trim().ifBlank { fallbackEmail }
+            val fullName = obj.optNonNullString("full_name").trim()
+            val role = UserRole.fromApiValue(obj.optNonNullString("role"))
+                ?: throw GupitApiException(
+                    kind = GupitErrorKind.PROFILE_NOT_FOUND,
+                    userMessage = "Your account role is unrecognized. Contact support.",
+                    retryable = false
+                )
+
+            if (id.isBlank()) {
+                throw GupitApiException(
+                    kind = GupitErrorKind.PROFILE_NOT_FOUND,
+                    userMessage = "Your account profile is incomplete. Please try again.",
+                    retryable = true
+                )
+            }
+
+            UserProfile(
+                id = id,
+                email = email,
+                fullName = fullName,
+                role = role,
+                createdAt = obj.optNonNullString("created_at"),
+                updatedAt = obj.optNonNullString("updated_at")
+            )
+        } catch (e: GupitApiException) {
+            throw e
+        } catch (e: JSONException) {
+            throw GupitApiException(
+                kind = GupitErrorKind.SERVICE_UNAVAILABLE,
+                userMessage = "Could not load account profile. Please try again.",
+                retryable = true,
+                cause = e
+            )
+        }
+    }
+
+    private fun parseUsageLogCount(body: String): Int {
+        return try {
+            JSONArray(body).length().coerceAtLeast(0)
+        } catch (e: JSONException) {
+            throw GupitApiException(
+                kind = GupitErrorKind.SERVICE_UNAVAILABLE,
+                userMessage = "Could not load daily scan quota.",
+                retryable = true,
+                cause = e
+            )
+        }
+    }
+
+    private fun parseQuotaObject(quotaObj: JSONObject?): DailyScanQuota? {
+        if (quotaObj == null) return null
+        val dailyLimit = quotaObj.optInt("daily_limit", DailyScanQuota.DEFAULT_DAILY_LIMIT)
+            .coerceAtLeast(1)
+        val usedToday = quotaObj.optInt("used_today", 0).coerceAtLeast(0)
+        val remaining = if (quotaObj.has("remaining") && !quotaObj.isNull("remaining")) {
+            quotaObj.optInt("remaining", (dailyLimit - usedToday).coerceAtLeast(0)).coerceAtLeast(0)
+        } else {
+            (dailyLimit - usedToday).coerceAtLeast(0)
+        }
+        val resetsAt = quotaObj.optNonNullString("resets_at").trim()
+        return DailyScanQuota(
+            dailyLimit = dailyLimit,
+            usedToday = usedToday,
+            remaining = remaining,
+            resetsAt = resetsAt
+        )
     }
 
     private fun parseAnalyzeResponse(body: String): AnalyzeResponse {
@@ -470,9 +960,12 @@ class SupabaseApiClient(
                 )
             }
 
+            val quota = parseQuotaObject(root.optJSONObject("quota"))
+
             AnalyzeResponse(
                 analysis = analysis,
-                recommendations = recommendations
+                recommendations = recommendations,
+                quota = quota
             )
         } catch (e: GupitApiException) {
             throw e
@@ -569,17 +1062,49 @@ class SupabaseApiClient(
         body: String,
         isProfileOverride: Boolean = false
     ): GupitApiException {
-        val errorObj = runCatching { JSONObject(body).optJSONObject("error") }.getOrNull()
-        val code = errorObj?.optNonNullString("code")?.ifBlank { null }
+        val root = runCatching { JSONObject(body) }.getOrNull()
+        val errorObj = root?.optJSONObject("error")
+        val topLevelErrorCode = if (errorObj == null) {
+            root?.optNonNullString("error")?.ifBlank { null }
+        } else {
+            null
+        }
+        val code = errorObj?.optNonNullString("code")?.ifBlank { null } ?: topLevelErrorCode
         val serverMessage = errorObj?.optNonNullString("message")?.ifBlank { null }
+            ?: root?.optNonNullString("message")?.ifBlank { null }
+        val parsedQuota = parseQuotaObject(root?.optJSONObject("quota"))
 
         return when {
+            statusCode == 429 && code == "DAILY_LIMIT_REACHED" -> GupitApiException(
+                kind = GupitErrorKind.DAILY_LIMIT_REACHED,
+                userMessage = serverMessage
+                    ?: "You have reached your daily limit of ${DailyScanQuota.DEFAULT_DAILY_LIMIT} AI style scans.",
+                retryable = false,
+                httpStatus = statusCode,
+                errorCode = "DAILY_LIMIT_REACHED",
+                quota = parsedQuota ?: DailyScanQuota(
+                    dailyLimit = DailyScanQuota.DEFAULT_DAILY_LIMIT,
+                    usedToday = DailyScanQuota.DEFAULT_DAILY_LIMIT,
+                    remaining = 0,
+                    resetsAt = currentManilaDayWindow().resetsAtIso
+                )
+            )
+
             statusCode == 401 || code == "UNAUTHORIZED" -> GupitApiException(
                 kind = GupitErrorKind.UNAUTHORIZED,
-                userMessage = "Your session expired. Please try again.",
-                retryable = true,
+                userMessage = "Your session expired. Please sign in again.",
+                retryable = false,
                 httpStatus = statusCode,
                 errorCode = code ?: "UNAUTHORIZED"
+            )
+
+            statusCode == 403 || code == "EMAIL_NOT_VERIFIED" -> GupitApiException(
+                kind = GupitErrorKind.EMAIL_NOT_VERIFIED,
+                userMessage = serverMessage
+                    ?: "Please verify your email address before running an AI style scan.",
+                retryable = false,
+                httpStatus = statusCode,
+                errorCode = code ?: "EMAIL_NOT_VERIFIED"
             )
 
             statusCode == 422 || code == "NO_FACE_DETECTED" -> GupitApiException(
@@ -643,15 +1168,62 @@ class SupabaseApiClient(
         }
     }
 
-    private fun mapAuthError(statusCode: Int, body: String): GupitApiException {
+    private fun mapAuthError(
+        statusCode: Int,
+        body: String,
+        isSignIn: Boolean = false,
+        isSignUp: Boolean = false,
+        isResend: Boolean = false
+    ): GupitApiException {
         val errorJson = runCatching { JSONObject(body) }.getOrNull()
         val code = errorJson?.optNonNullString("error_code")?.ifBlank { null }
             ?: errorJson?.optNonNullString("code")?.ifBlank { null }
+            ?: errorJson?.optNonNullString("error")?.ifBlank { null }
+        val serverMsg = errorJson?.optNonNullString("msg")?.ifBlank { null }
+            ?: errorJson?.optNonNullString("error_description")?.ifBlank { null }
+            ?: errorJson?.optNonNullString("message")?.ifBlank { null }
+        val normalizedCode = code?.lowercase(Locale.US).orEmpty()
+        val normalizedMsg = serverMsg?.lowercase(Locale.US).orEmpty()
 
         return when {
-            statusCode == 429 -> GupitApiException(
+            normalizedCode == "email_not_confirmed" ||
+                normalizedMsg.contains("email not confirmed") ||
+                normalizedMsg.contains("confirm your email") -> GupitApiException(
+                kind = GupitErrorKind.EMAIL_NOT_VERIFIED,
+                userMessage = "Your email is not verified yet. Open the confirmation link sent to your inbox, or resend the verification email.",
+                retryable = false,
+                httpStatus = statusCode,
+                errorCode = code ?: "email_not_confirmed"
+            )
+
+            normalizedCode == "invalid_credentials" ||
+                normalizedCode == "invalid_grant" ||
+                normalizedMsg.contains("invalid login credentials") -> GupitApiException(
+                kind = GupitErrorKind.INVALID_CREDENTIALS,
+                userMessage = "Incorrect email or password. Please try again.",
+                retryable = false,
+                httpStatus = statusCode,
+                errorCode = code ?: "invalid_credentials"
+            )
+
+            normalizedCode == "user_already_exists" ||
+                normalizedCode == "email_exists" ||
+                normalizedMsg.contains("already registered") ||
+                normalizedMsg.contains("already exists") -> GupitApiException(
+                kind = GupitErrorKind.USER_ALREADY_EXISTS,
+                userMessage = "An account with this email already exists. Try signing in instead.",
+                retryable = false,
+                httpStatus = statusCode,
+                errorCode = code ?: "user_already_exists"
+            )
+
+            statusCode == 429 || normalizedCode == "over_email_send_rate_limit" -> GupitApiException(
                 kind = GupitErrorKind.RATE_LIMITED,
-                userMessage = "Too many requests right now. Please wait a moment and try again.",
+                userMessage = if (isResend) {
+                    "Please wait a moment before requesting another verification email."
+                } else {
+                    "Too many attempts right now. Please wait a moment and try again."
+                },
                 retryable = true,
                 httpStatus = statusCode,
                 errorCode = code
@@ -667,7 +1239,7 @@ class SupabaseApiClient(
 
             statusCode == 401 || statusCode == 403 -> GupitApiException(
                 kind = GupitErrorKind.UNAUTHORIZED,
-                userMessage = "Could not authorize app session. Check your Supabase publishable key configuration.",
+                userMessage = serverMsg ?: "Your session is no longer valid. Please sign in again.",
                 retryable = false,
                 httpStatus = statusCode,
                 errorCode = code
@@ -675,7 +1247,12 @@ class SupabaseApiClient(
 
             else -> GupitApiException(
                 kind = GupitErrorKind.UNEXPECTED,
-                userMessage = "Could not start an anonymous session. Please try again.",
+                userMessage = serverMsg ?: when {
+                    isSignIn -> "Unable to sign in right now. Please try again."
+                    isSignUp -> "Unable to create your account right now. Please try again."
+                    isResend -> "Could not resend the verification email. Please try again."
+                    else -> "Authentication request could not be completed. Please try again."
+                },
                 retryable = true,
                 httpStatus = statusCode,
                 errorCode = code
@@ -690,8 +1267,8 @@ class SupabaseApiClient(
         return when {
             statusCode == 401 -> GupitApiException(
                 kind = GupitErrorKind.UNAUTHORIZED,
-                userMessage = "Your session expired. Please try again.",
-                retryable = true,
+                userMessage = "Your session expired. Please sign in again.",
+                retryable = false,
                 httpStatus = statusCode,
                 errorCode = code ?: "UNAUTHORIZED"
             )
@@ -706,7 +1283,7 @@ class SupabaseApiClient(
 
             statusCode >= 500 -> GupitApiException(
                 kind = GupitErrorKind.SERVICE_UNAVAILABLE,
-                userMessage = "Saved styles service is temporarily unavailable. Please try again.",
+                userMessage = "Service is temporarily unavailable. Please try again.",
                 retryable = true,
                 httpStatus = statusCode,
                 errorCode = code
@@ -761,6 +1338,7 @@ class SupabaseApiClient(
         private const val ANALYZE_READ_TIMEOUT_MS = 45_000
         private const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000
         private const val DEFAULT_READ_TIMEOUT_MS = 20_000
+        private const val MAX_FULL_NAME_LENGTH = 120
         private const val MAX_BARBER_NOTES_LENGTH = 2000
         private const val MAX_RESPONSE_BYTES = 512 * 1024
     }

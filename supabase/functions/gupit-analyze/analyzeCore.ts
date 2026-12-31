@@ -11,6 +11,9 @@ export const MAX_WHY_IT_FITS_CHARS = 240;
 export const MAX_BARBER_NOTES_CHARS = 400;
 export const MAX_CANDIDATES = 8;
 export const MAX_RECOMMENDATIONS = 3;
+export const DAILY_FULL_SCAN_LIMIT = 5;
+
+const MANILA_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 export const FACE_SHAPES = ["oval", "round", "square", "oblong", "heart", "diamond", "triangle"] as const;
 export const HAIR_TYPES = ["straight", "wavy", "curly", "coily"] as const;
@@ -109,6 +112,68 @@ export interface HydratedRecommendation {
 export interface AnalyzeResponsePayload {
   analysis: VisionTraits;
   recommendations: HydratedRecommendation[];
+}
+
+export type UsageRequestType = "full_scan" | "profile_override";
+
+export interface DailyQuota {
+  daily_limit: number;
+  used_today: number;
+  remaining: number;
+  resets_at: string;
+}
+
+export interface ManilaDayWindow {
+  dayStartIso: string;
+  resetsAtIso: string;
+}
+
+export type AnalyzeHttpResponsePayload = AnalyzeResponsePayload & {
+  quota: DailyQuota;
+};
+
+export interface AuthenticatedUser {
+  id: string;
+  emailConfirmedAt: string | null;
+}
+
+export interface FullScanReservation {
+  allowed: boolean;
+  logId: string | null;
+  usedToday: number;
+}
+
+export interface AnalyzeHttpDeps {
+  authenticateUser: (token: string) => Promise<{
+    user: AuthenticatedUser;
+    queryCandidates: (
+      faceShape: FaceShape,
+      effectiveHairType: HairType,
+      preferences: PreferencesInput,
+    ) => Promise<HairstyleRow[]>;
+  }>;
+  reserveFullScan: (
+    userId: string,
+    dayStartIso: string,
+    resetsAtIso: string,
+    dailyLimit: number,
+  ) => Promise<FullScanReservation>;
+  releaseFullScan: (logId: string) => Promise<void>;
+  countFullScansInWindow: (
+    userId: string,
+    dayStartIso: string,
+    resetsAtIso: string,
+  ) => Promise<number>;
+  recordUsageLog: (
+    userId: string,
+    requestType: UsageRequestType,
+  ) => Promise<void>;
+  getGeminiClient: () => GeminiClient;
+  corsHeaders: Record<string, string>;
+  visionModelOverride?: string;
+  rankModelOverride?: string;
+  now?: () => Date;
+  logger?: { warn?: (message: string) => void; error: (message: string) => void };
 }
 
 export interface AnalyzeExecutionDeps {
@@ -974,4 +1039,279 @@ export async function executeAnalyzePipeline(
     analysis: traits,
     recommendations,
   };
+}
+
+function formatUtcDatePart(date: Date): string {
+  const year = String(date.getUTCFullYear()).padStart(4, "0");
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function getManilaDayWindow(now: Date = new Date()): ManilaDayWindow {
+  const manilaShifted = new Date(now.getTime() + MANILA_UTC_OFFSET_MS);
+  const year = manilaShifted.getUTCFullYear();
+  const month = manilaShifted.getUTCMonth();
+  const day = manilaShifted.getUTCDate();
+
+  const dayStartDate = formatUtcDatePart(manilaShifted);
+  const nextDayDate = formatUtcDatePart(new Date(Date.UTC(year, month, day + 1)));
+
+  return {
+    dayStartIso: `${dayStartDate}T00:00:00+08:00`,
+    resetsAtIso: `${nextDayDate}T00:00:00+08:00`,
+  };
+}
+
+export function jsonResponse(
+  body: unknown,
+  status: number,
+  corsHeaders: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
+
+export async function readJsonBodyWithLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<Record<string, unknown>> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBytes} bytes.`);
+    }
+  }
+
+  if (!req.body) {
+    throw new HttpError(400, "INVALID_PAYLOAD", "Request body is required.");
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBytes} bytes.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    throw new HttpError(400, "INVALID_PAYLOAD", "Request body cannot be empty.");
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(merged));
+  } catch {
+    throw new HttpError(400, "INVALID_PAYLOAD", "Request body must be valid JSON.");
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new HttpError(400, "INVALID_PAYLOAD", "Request body must be a JSON object.");
+  }
+
+  return parsed;
+}
+
+export function extractBearerToken(req: Request): string {
+  const authHeader = req.headers.get("authorization") ?? "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const token = bearerMatch?.[1]?.trim() ?? "";
+  if (!token) {
+    throw new HttpError(401, "UNAUTHORIZED", "Missing Bearer authorization token.");
+  }
+  return token;
+}
+
+export async function handleAnalyzeRequest(
+  req: Request,
+  deps: AnalyzeHttpDeps,
+): Promise<Response> {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: deps.corsHeaders });
+  }
+
+  const logger = deps.logger ?? console;
+
+  try {
+    if (req.method !== "POST") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Only POST requests are supported.");
+    }
+
+    const contentType = req.headers.get("content-type")?.toLowerCase() ?? "";
+    const mediaType = contentType.split(";")[0]?.trim() ?? "";
+    if (mediaType !== "application/json") {
+      throw new HttpError(400, "INVALID_PAYLOAD", "Content-Type must be application/json.");
+    }
+
+    const token = extractBearerToken(req);
+    const { user, queryCandidates } = await deps.authenticateUser(token);
+
+    if (!user.emailConfirmedAt || user.emailConfirmedAt.trim().length === 0) {
+      throw new HttpError(
+        403,
+        "EMAIL_NOT_VERIFIED",
+        "Please verify your email address before using AI style scans.",
+      );
+    }
+
+    const rawBody = await readJsonBodyWithLimit(req, MAX_RAW_BODY_BYTES);
+    const parsedRequest = parseAnalyzeRequest(rawBody);
+
+    const currentTime = deps.now ? deps.now() : new Date();
+    const { dayStartIso, resetsAtIso } = getManilaDayWindow(currentTime);
+
+    if (parsedRequest.mode === "vision") {
+      const reservation = await deps.reserveFullScan(
+        user.id,
+        dayStartIso,
+        resetsAtIso,
+        DAILY_FULL_SCAN_LIMIT,
+      );
+
+      if (!reservation.allowed) {
+        return jsonResponse(
+          {
+            error: "DAILY_LIMIT_REACHED",
+            message: "You have reached your daily limit of 5 AI style scans.",
+            quota: {
+              daily_limit: DAILY_FULL_SCAN_LIMIT,
+              used_today: reservation.usedToday,
+              remaining: 0,
+              resets_at: resetsAtIso,
+            },
+          },
+          429,
+          deps.corsHeaders,
+        );
+      }
+
+      let result: AnalyzeResponsePayload;
+      try {
+        const geminiClient = deps.getGeminiClient();
+        result = await executeAnalyzePipeline(parsedRequest, {
+          geminiClient,
+          queryCandidates,
+          visionModelOverride: deps.visionModelOverride,
+          rankModelOverride: deps.rankModelOverride,
+          logger,
+        });
+      } catch (pipelineErr) {
+        if (reservation.logId) {
+          try {
+            await deps.releaseFullScan(reservation.logId);
+          } catch (releaseErr) {
+            const warn = logger.warn ?? ((msg: string) => console.warn(msg));
+            warn(
+              `[gupit-analyze] Failed to release reserved full_scan logId=${reservation.logId}: ${
+                releaseErr instanceof Error ? releaseErr.message : "unknown"
+              }`,
+            );
+          }
+        }
+        throw pipelineErr;
+      }
+
+      const quota: DailyQuota = {
+        daily_limit: DAILY_FULL_SCAN_LIMIT,
+        used_today: reservation.usedToday,
+        remaining: Math.max(0, DAILY_FULL_SCAN_LIMIT - reservation.usedToday),
+        resets_at: resetsAtIso,
+      };
+
+      const payload: AnalyzeHttpResponsePayload = {
+        ...result,
+        quota,
+      };
+      return jsonResponse(payload, 200, deps.corsHeaders);
+    }
+
+    const usedToday = await deps.countFullScansInWindow(user.id, dayStartIso, resetsAtIso);
+    const geminiClient = deps.getGeminiClient();
+    const result = await executeAnalyzePipeline(parsedRequest, {
+      geminiClient,
+      queryCandidates,
+      visionModelOverride: deps.visionModelOverride,
+      rankModelOverride: deps.rankModelOverride,
+      logger,
+    });
+
+    try {
+      await deps.recordUsageLog(user.id, "profile_override");
+    } catch (logErr) {
+      const warn = logger.warn ?? ((msg: string) => console.warn(msg));
+      warn(
+        `[gupit-analyze] Failed to record profile_override usage log for user=${user.id}: ${
+          logErr instanceof Error ? logErr.message : "unknown"
+        }`,
+      );
+    }
+
+    const quota: DailyQuota = {
+      daily_limit: DAILY_FULL_SCAN_LIMIT,
+      used_today: usedToday,
+      remaining: Math.max(0, DAILY_FULL_SCAN_LIMIT - usedToday),
+      resets_at: resetsAtIso,
+    };
+
+    const payload: AnalyzeHttpResponsePayload = {
+      ...result,
+      quota,
+    };
+    return jsonResponse(payload, 200, deps.corsHeaders);
+  } catch (err) {
+    if (err instanceof HttpError || err instanceof GeminiApiError) {
+      return jsonResponse(
+        {
+          error: {
+            code: err.code,
+            message: err.message,
+            retryable: err.retryable,
+          },
+        },
+        err.status,
+        deps.corsHeaders,
+      );
+    }
+
+    logger.error(
+      `Unhandled gupit-analyze error: ${err instanceof Error ? err.message : "unknown"}`,
+    );
+    return jsonResponse(
+      {
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "An unexpected error occurred.",
+          retryable: false,
+        },
+      },
+      500,
+      deps.corsHeaders,
+    );
+  }
 }

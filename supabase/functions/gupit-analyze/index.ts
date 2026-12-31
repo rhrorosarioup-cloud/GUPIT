@@ -4,23 +4,23 @@ import {
   DEFAULT_GEMINI_MAX_RETRIES,
   DEFAULT_GEMINI_TIMEOUT_MS,
   FALLBACK_GEMINI_MODEL,
-  GeminiApiError,
   PRIMARY_GEMINI_MODEL,
   TERTIARY_GEMINI_MODEL,
+  type GeminiClient,
 } from "../_shared/geminiClient.ts";
 import {
   collectCatalogCandidates,
-  executeAnalyzePipeline,
+  handleAnalyzeRequest,
   HttpError,
-  isPlainObject,
   MAX_CANDIDATES,
-  MAX_RAW_BODY_BYTES,
-  parseAnalyzeRequest,
+  type AuthenticatedUser,
   type CandidateTierFilter,
   type FaceShape,
+  type FullScanReservation,
   type HairstyleRow,
   type HairType,
   type PreferencesInput,
+  type UsageRequestType,
 } from "./analyzeCore.ts";
 
 function buildCorsHeaders(): Record<string, string> {
@@ -36,110 +36,60 @@ function buildCorsHeaders(): Record<string, string> {
   return headers;
 }
 
-function jsonResponse(
-  body: unknown,
-  status: number,
-  corsHeaders: Record<string, string>,
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      ...corsHeaders,
-      "Content-Type": "application/json; charset=utf-8",
-    },
-  });
-}
-
-async function readJsonBodyWithLimit(
-  req: Request,
-  maxBytes: number,
-): Promise<Record<string, unknown>> {
-  const contentLengthHeader = req.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const contentLength = Number(contentLengthHeader);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBytes} bytes.`);
-    }
-  }
-
-  if (!req.body) {
-    throw new HttpError(400, "INVALID_PAYLOAD", "Request body is required.");
-  }
-
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBytes} bytes.`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (totalBytes === 0) {
-    throw new HttpError(400, "INVALID_PAYLOAD", "Request body cannot be empty.");
-  }
-
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(merged));
-  } catch {
-    throw new HttpError(400, "INVALID_PAYLOAD", "Request body must be valid JSON.");
-  }
-
-  if (!isPlainObject(parsed)) {
-    throw new HttpError(400, "INVALID_PAYLOAD", "Request body must be a JSON object.");
-  }
-
-  return parsed;
-}
-
-async function authenticateCaller(req: Request): Promise<SupabaseClient> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  const token = bearerMatch?.[1]?.trim() ?? "";
-
-  if (!token) {
-    throw new HttpError(401, "UNAUTHORIZED", "Missing Bearer authorization token.");
-  }
-
-  const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim();
-  const supabaseKey =
+function getAnonSupabaseConfig(): { supabaseUrl: string; supabaseAnonKey: string } {
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim() ?? "";
+  const supabaseAnonKey =
     Deno.env.get("SUPABASE_ANON_KEY")?.trim() ||
-    Deno.env.get("SUPABASE_PUBLISHABLE_KEY")?.trim();
+    Deno.env.get("SUPABASE_PUBLISHABLE_KEY")?.trim() ||
+    "";
 
-  if (!supabaseUrl || !supabaseKey) {
+  if (!supabaseUrl || !supabaseAnonKey) {
     throw new HttpError(500, "INTERNAL_ERROR", "Backend authentication is not configured.");
   }
 
-  const supabase = createClient(supabaseUrl, supabaseKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: { headers: { Authorization: `Bearer ${token}` } },
-  });
+  return { supabaseUrl, supabaseAnonKey };
+}
 
-  const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data?.user) {
-    throw new HttpError(401, "UNAUTHORIZED", "Invalid or expired authentication token.");
+function getServiceRoleConfig(): { supabaseUrl: string; serviceRoleKey: string } {
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim() ?? "";
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim() ?? "";
+
+  if (!supabaseUrl || !serviceRoleKey) {
+    throw new HttpError(500, "INTERNAL_ERROR", "Backend service role is not configured.");
   }
 
-  return supabase;
+  return { supabaseUrl, serviceRoleKey };
+}
+
+function buildGeminiClientFromEnv(): GeminiClient {
+  const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
+  if (!geminiApiKey) {
+    console.error(
+      "[gupit-analyze] 503 stage=config status=missing_secret error=GEMINI_API_KEY secret is not configured",
+    );
+    throw new HttpError(
+      503,
+      "UPSTREAM_UNAVAILABLE",
+      "Analysis provider is not configured.",
+      true,
+    );
+  }
+
+  const fallbackModelsEnv = Deno.env.get("GEMINI_FALLBACK_MODELS")?.trim();
+  const fallbackModels = fallbackModelsEnv
+    ? fallbackModelsEnv.split(",").map((model) => model.trim()).filter(Boolean)
+    : [
+        Deno.env.get("GEMINI_FALLBACK_MODEL")?.trim() || FALLBACK_GEMINI_MODEL,
+        Deno.env.get("GEMINI_TERTIARY_MODEL")?.trim() || TERTIARY_GEMINI_MODEL,
+      ];
+
+  return createGeminiClient({
+    apiKey: geminiApiKey,
+    primaryModel: Deno.env.get("GEMINI_PRIMARY_MODEL")?.trim() || PRIMARY_GEMINI_MODEL,
+    fallbackModels,
+    timeoutMs: DEFAULT_GEMINI_TIMEOUT_MS,
+    maxRetries: DEFAULT_GEMINI_MAX_RETRIES,
+  });
 }
 
 async function fetchCandidateTier(
@@ -211,92 +161,153 @@ async function queryCatalogCandidates(
   return candidates;
 }
 
-Deno.serve(async (req: Request): Promise<Response> => {
-  const corsHeaders = buildCorsHeaders();
+async function reserveFullScan(
+  serviceClient: SupabaseClient,
+  userId: string,
+  dayStartIso: string,
+  resetsAtIso: string,
+  dailyLimit: number,
+): Promise<FullScanReservation> {
+  const { data, error } = await serviceClient.rpc("reserve_ai_full_scan", {
+    p_user_id: userId,
+    p_day_start: dayStartIso,
+    p_resets_at: resetsAtIso,
+    p_daily_limit: dailyLimit,
+  });
 
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders });
-  }
-
-  try {
-    if (req.method !== "POST") {
-      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Only POST requests are supported.");
-    }
-
-    const contentType = req.headers.get("content-type")?.toLowerCase() ?? "";
-    const mediaType = contentType.split(";")[0]?.trim() ?? "";
-    if (mediaType !== "application/json") {
-      throw new HttpError(400, "INVALID_PAYLOAD", "Content-Type must be application/json.");
-    }
-
-    const supabase = await authenticateCaller(req);
-    const rawBody = await readJsonBodyWithLimit(req, MAX_RAW_BODY_BYTES);
-    const parsedRequest = parseAnalyzeRequest(rawBody);
-
-    const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
-    if (!geminiApiKey) {
-      console.error(
-        "[gupit-analyze] 503 stage=config status=missing_secret error=GEMINI_API_KEY secret is not configured",
-      );
-      throw new HttpError(
-        503,
-        "UPSTREAM_UNAVAILABLE",
-        "Analysis provider is not configured.",
-        true,
-      );
-    }
-
-    const fallbackModelsEnv = Deno.env.get("GEMINI_FALLBACK_MODELS")?.trim();
-    const fallbackModels = fallbackModelsEnv
-      ? fallbackModelsEnv.split(",").map((model) => model.trim()).filter(Boolean)
-      : [
-          Deno.env.get("GEMINI_FALLBACK_MODEL")?.trim() || FALLBACK_GEMINI_MODEL,
-          Deno.env.get("GEMINI_TERTIARY_MODEL")?.trim() || TERTIARY_GEMINI_MODEL,
-        ];
-
-    const geminiClient = createGeminiClient({
-      apiKey: geminiApiKey,
-      primaryModel: Deno.env.get("GEMINI_PRIMARY_MODEL")?.trim() || PRIMARY_GEMINI_MODEL,
-      fallbackModels,
-      timeoutMs: DEFAULT_GEMINI_TIMEOUT_MS,
-      maxRetries: DEFAULT_GEMINI_MAX_RETRIES,
-    });
-
-    const result = await executeAnalyzePipeline(parsedRequest, {
-      geminiClient,
-      queryCandidates: (faceShape, effectiveHairType, preferences) =>
-        queryCatalogCandidates(supabase, faceShape, effectiveHairType, preferences),
-      visionModelOverride: Deno.env.get("GEMINI_VISION_MODEL")?.trim() || undefined,
-      rankModelOverride: Deno.env.get("GEMINI_RANK_MODEL")?.trim() || undefined,
-    });
-
-    return jsonResponse(result, 200, corsHeaders);
-  } catch (err) {
-    if (err instanceof HttpError || err instanceof GeminiApiError) {
-      return jsonResponse(
-        {
-          error: {
-            code: err.code,
-            message: err.message,
-            retryable: err.retryable,
-          },
-        },
-        err.status,
-        corsHeaders,
-      );
-    }
-
-    console.error("Unhandled gupit-analyze error:", err instanceof Error ? err.message : "unknown");
-    return jsonResponse(
-      {
-        error: {
-          code: "INTERNAL_ERROR",
-          message: "An unexpected error occurred.",
-          retryable: false,
-        },
-      },
-      500,
-      corsHeaders,
+  const row = Array.isArray(data) ? data[0] : data;
+  if (error || !row || typeof row.allowed !== "boolean" || typeof row.used_today !== "number") {
+    console.error(
+      `[gupit-analyze] 503 stage=reserve_full_scan status=${error?.code ?? "rpc_error"} error=${
+        error?.message ?? "Invalid reservation RPC response"
+      }`,
+    );
+    throw new HttpError(
+      503,
+      "UPSTREAM_UNAVAILABLE",
+      "Could not verify daily AI scan quota.",
+      true,
     );
   }
+
+  return {
+    allowed: row.allowed,
+    logId: typeof row.log_id === "string" ? row.log_id : null,
+    usedToday: row.used_today,
+  };
+}
+
+async function releaseFullScan(
+  serviceClient: SupabaseClient,
+  logId: string,
+): Promise<void> {
+  const { error } = await serviceClient
+    .from("ai_usage_logs")
+    .delete()
+    .eq("id", logId);
+
+  if (error) {
+    console.warn(
+      `[gupit-analyze] stage=release_full_scan logId=${logId} status=${error.code ?? "db_error"} error=${error.message}`,
+    );
+  }
+}
+
+async function countFullScansInWindow(
+  serviceClient: SupabaseClient,
+  userId: string,
+  dayStartIso: string,
+  resetsAtIso: string,
+): Promise<number> {
+  const { count, error } = await serviceClient
+    .from("ai_usage_logs")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .eq("request_type", "full_scan")
+    .gte("created_at", dayStartIso)
+    .lt("created_at", resetsAtIso);
+
+  if (error) {
+    console.error(
+      `[gupit-analyze] 503 stage=quota_query status=${error.code ?? "db_error"} error=${error.message}`,
+    );
+    throw new HttpError(
+      503,
+      "UPSTREAM_UNAVAILABLE",
+      "Could not verify daily AI scan quota.",
+      true,
+    );
+  }
+
+  return count ?? 0;
+}
+
+async function recordUsageLog(
+  serviceClient: SupabaseClient,
+  userId: string,
+  requestType: UsageRequestType,
+): Promise<void> {
+  const { error } = await serviceClient
+    .from("ai_usage_logs")
+    .insert({ user_id: userId, request_type: requestType });
+
+  if (error) {
+    console.warn(
+      `[gupit-analyze] stage=usage_log_insert requestType=${requestType} status=${
+        error.code ?? "db_error"
+      } error=${error.message}`,
+    );
+  }
+}
+
+Deno.serve(async (req: Request): Promise<Response> => {
+  const corsHeaders = buildCorsHeaders();
+  let serviceClient: SupabaseClient | null = null;
+
+  const ensureServiceClient = (): SupabaseClient => {
+    if (!serviceClient) {
+      const { supabaseUrl, serviceRoleKey } = getServiceRoleConfig();
+      serviceClient = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+    }
+    return serviceClient;
+  };
+
+  return await handleAnalyzeRequest(req, {
+    corsHeaders,
+    authenticateUser: async (token: string) => {
+      const { supabaseUrl, supabaseAnonKey } = getAnonSupabaseConfig();
+      const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { headers: { Authorization: `Bearer ${token}` } },
+      });
+
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data?.user) {
+        throw new HttpError(401, "UNAUTHORIZED", "Invalid or expired authentication token.");
+      }
+
+      const user: AuthenticatedUser = {
+        id: data.user.id,
+        emailConfirmedAt: data.user.email_confirmed_at ?? null,
+      };
+
+      return {
+        user,
+        queryCandidates: (faceShape, effectiveHairType, preferences) =>
+          queryCatalogCandidates(supabase, faceShape, effectiveHairType, preferences),
+      };
+    },
+    reserveFullScan: (userId, dayStartIso, resetsAtIso, dailyLimit) =>
+      reserveFullScan(ensureServiceClient(), userId, dayStartIso, resetsAtIso, dailyLimit),
+    releaseFullScan: (logId) => releaseFullScan(ensureServiceClient(), logId),
+    countFullScansInWindow: (userId, dayStartIso, resetsAtIso) =>
+      countFullScansInWindow(ensureServiceClient(), userId, dayStartIso, resetsAtIso),
+    recordUsageLog: (userId, requestType) =>
+      recordUsageLog(ensureServiceClient(), userId, requestType),
+    getGeminiClient: buildGeminiClientFromEnv,
+    visionModelOverride: Deno.env.get("GEMINI_VISION_MODEL")?.trim() || undefined,
+    rankModelOverride: Deno.env.get("GEMINI_RANK_MODEL")?.trim() || undefined,
+  });
 });

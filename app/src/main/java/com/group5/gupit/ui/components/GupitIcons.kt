@@ -23,6 +23,14 @@ object GupitIcons {
     private var _copy: ImageVector? = null
     private var _chevronDown: ImageVector? = null
     private var _chevronUp: ImageVector? = null
+    private var _store: ImageVector? = null
+    private var _queue: ImageVector? = null
+    private var _qrCode: ImageVector? = null
+    private var _styles: ImageVector? = null
+    private var _reports: ImageVector? = null
+    private var _metrics: ImageVector? = null
+    private var _signOut: ImageVector? = null
+    private var _mail: ImageVector? = null
 
     val Home: ImageVector
         get() = _home ?: buildStrokeIcon("GupitHome") {
@@ -54,27 +62,22 @@ object GupitIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
-                // Top-left corner
                 moveTo(4f, 8.5f)
                 lineTo(4f, 5f)
                 quadTo(4f, 4f, 5f, 4f)
                 lineTo(8.5f, 4f)
-                // Top-right corner
                 moveTo(15.5f, 4f)
                 lineTo(19f, 4f)
                 quadTo(20f, 4f, 20f, 5f)
                 lineTo(20f, 8.5f)
-                // Bottom-right corner
                 moveTo(20f, 15.5f)
                 lineTo(20f, 19f)
                 quadTo(20f, 20f, 19f, 20f)
                 lineTo(15.5f, 20f)
-                // Bottom-left corner
                 moveTo(8.5f, 20f)
                 lineTo(5f, 20f)
                 quadTo(4f, 20f, 4f, 19f)
                 lineTo(4f, 15.5f)
-                // Center horizontal scan line
                 moveTo(7.5f, 12f)
                 lineTo(16.5f, 12f)
             }
@@ -99,6 +102,205 @@ object GupitIcons {
                 close()
             }
         }.also { _saved = it }
+
+    val Store: ImageVector
+        get() = _store ?: buildStrokeIcon("GupitStore") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 9.5f)
+                lineTo(5.5f, 4.5f)
+                lineTo(18.5f, 4.5f)
+                lineTo(20f, 9.5f)
+                close()
+                moveTo(5.5f, 9.5f)
+                lineTo(5.5f, 19.5f)
+                lineTo(18.5f, 19.5f)
+                lineTo(18.5f, 9.5f)
+                moveTo(9.5f, 19.5f)
+                lineTo(9.5f, 14f)
+                lineTo(14.5f, 14f)
+                lineTo(14.5f, 19.5f)
+            }
+        }.also { _store = it }
+
+    val Queue: ImageVector
+        get() = _queue ?: buildStrokeIcon("GupitQueue") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.5f, 6.5f)
+                lineTo(19.5f, 6.5f)
+                moveTo(4.5f, 12f)
+                lineTo(15.5f, 12f)
+                moveTo(4.5f, 17.5f)
+                lineTo(12f, 17.5f)
+                moveTo(16.5f, 15.5f)
+                lineTo(19.5f, 18.5f)
+                moveTo(19.5f, 15.5f)
+                lineTo(16.5f, 18.5f)
+            }
+        }.also { _queue = it }
+
+    val QrCode: ImageVector
+        get() = _qrCode ?: buildStrokeIcon("GupitQrCode") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Top-left finder
+                moveTo(4f, 4f)
+                lineTo(9.5f, 4f)
+                lineTo(9.5f, 9.5f)
+                lineTo(4f, 9.5f)
+                close()
+                // Top-right finder
+                moveTo(14.5f, 4f)
+                lineTo(20f, 4f)
+                lineTo(20f, 9.5f)
+                lineTo(14.5f, 9.5f)
+                close()
+                // Bottom-left finder
+                moveTo(4f, 14.5f)
+                lineTo(9.5f, 14.5f)
+                lineTo(9.5f, 20f)
+                lineTo(4f, 20f)
+                close()
+                // Bottom-right modules
+                moveTo(14.5f, 14.5f)
+                lineTo(14.5f, 17f)
+                moveTo(17.5f, 14.5f)
+                lineTo(20f, 14.5f)
+                lineTo(20f, 20f)
+                lineTo(14.5f, 20f)
+            }
+        }.also { _qrCode = it }
+
+    val Styles: ImageVector
+        get() = _styles ?: buildStrokeIcon("GupitStyles") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.5f, 4.5f)
+                lineTo(10.5f, 4.5f)
+                lineTo(10.5f, 10.5f)
+                lineTo(4.5f, 10.5f)
+                close()
+                moveTo(13.5f, 4.5f)
+                lineTo(19.5f, 4.5f)
+                lineTo(19.5f, 10.5f)
+                lineTo(13.5f, 10.5f)
+                close()
+                moveTo(4.5f, 13.5f)
+                lineTo(10.5f, 13.5f)
+                lineTo(10.5f, 19.5f)
+                lineTo(4.5f, 19.5f)
+                close()
+                moveTo(13.5f, 13.5f)
+                lineTo(19.5f, 13.5f)
+                lineTo(19.5f, 19.5f)
+                lineTo(13.5f, 19.5f)
+                close()
+            }
+        }.also { _styles = it }
+
+    val Reports: ImageVector
+        get() = _reports ?: buildStrokeIcon("GupitReports") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3.5f)
+                lineTo(19f, 6.2f)
+                lineTo(19f, 12.2f)
+                quadTo(19f, 17.2f, 12f, 20.5f)
+                quadTo(5f, 17.2f, 5f, 12.2f)
+                lineTo(5f, 6.2f)
+                close()
+                moveTo(12f, 8.8f)
+                lineTo(12f, 12.8f)
+                moveTo(12f, 15.8f)
+                lineTo(12f, 16f)
+            }
+        }.also { _reports = it }
+
+    val Metrics: ImageVector
+        get() = _metrics ?: buildStrokeIcon("GupitMetrics") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.5f, 19.5f)
+                lineTo(19.5f, 19.5f)
+                moveTo(7f, 19.5f)
+                lineTo(7f, 13f)
+                moveTo(12f, 19.5f)
+                lineTo(12f, 7.5f)
+                moveTo(17f, 19.5f)
+                lineTo(17f, 10.5f)
+            }
+        }.also { _metrics = it }
+
+    val SignOut: ImageVector
+        get() = _signOut ?: buildStrokeIcon("GupitSignOut") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(14.5f, 5f)
+                lineTo(6.5f, 5f)
+                quadTo(5.5f, 5f, 5.5f, 6f)
+                lineTo(5.5f, 18f)
+                quadTo(5.5f, 19f, 6.5f, 19f)
+                lineTo(14.5f, 19f)
+                moveTo(10.5f, 12f)
+                lineTo(19.5f, 12f)
+                moveTo(16.5f, 9f)
+                lineTo(19.5f, 12f)
+                lineTo(16.5f, 15f)
+            }
+        }.also { _signOut = it }
+
+    val Mail: ImageVector
+        get() = _mail ?: buildStrokeIcon("GupitMail") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.5f, 6f)
+                lineTo(19.5f, 6f)
+                quadTo(20.5f, 6f, 20.5f, 7f)
+                lineTo(20.5f, 17f)
+                quadTo(20.5f, 18f, 19.5f, 18f)
+                lineTo(4.5f, 18f)
+                quadTo(3.5f, 18f, 3.5f, 17f)
+                lineTo(3.5f, 7f)
+                quadTo(3.5f, 6f, 4.5f, 6f)
+                close()
+                moveTo(4.5f, 7.2f)
+                lineTo(12f, 12.8f)
+                lineTo(19.5f, 7.2f)
+            }
+        }.also { _mail = it }
 
     val Back: ImageVector
         get() = _back ?: buildStrokeIcon("GupitBack") {
@@ -210,7 +412,6 @@ object GupitIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
-                // Front sheet
                 moveTo(9.5f, 9f)
                 lineTo(18.5f, 9f)
                 quadTo(19.5f, 9f, 19.5f, 10f)
@@ -221,7 +422,6 @@ object GupitIcons {
                 lineTo(8.5f, 10f)
                 quadTo(8.5f, 9f, 9.5f, 9f)
                 close()
-                // Back sheet outline
                 moveTo(6f, 15f)
                 lineTo(5.5f, 15f)
                 quadTo(4.5f, 15f, 4.5f, 14f)
